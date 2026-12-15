@@ -17,6 +17,15 @@ void DCTouchRange(void* addr, u32 nBytes);
 void ICInvalidateRange(void* addr, u32 nBytes);
 
 #ifdef TARGET_PC
+/* Aurora: called with each range the data cache functions above receive (and the
+ * locked-cache stores' destinations), from whichever thread calls them. The cache
+ * operations do nothing on PC, but they mark memory the CPU wrote or a DMA is about to
+ * fill, which a texture cache can use. Returns the previous callback. */
+typedef void (*OSCacheRangeCallback)(const void* addr, u32 nBytes);
+OSCacheRangeCallback OSSetCacheRangeCallback(OSCacheRangeCallback callback);
+#endif
+
+#ifdef TARGET_PC
 extern void* LCGetBase(void);
 #else
 #define LC_BASE_PREFIX 0xE000

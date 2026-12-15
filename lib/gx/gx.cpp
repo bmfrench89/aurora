@@ -3,6 +3,7 @@
 #include "pipeline.hpp"
 #include "replay.hpp"
 #include "texture.hpp"
+#include "trace_hash.hpp"
 #include "../dolphin/vi/vi_internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../internal.hpp"
@@ -536,6 +537,7 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
 
   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
   std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
+  Hasher traceKey; // what the bind group binds, for the draw trace (trace_hash.hpp)
   for (u32 i = 0; i < MaxTextures; ++i) {
     const auto& tex = g_gxState.textures[i];
     WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
@@ -555,6 +557,31 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
         sampler.maxAnisotropy = 1;
       }
       samplerEntry.sampler = gfx::sampler_ref(sampler).Get();
+      if (trace_hash::g_draws)
+        UNLIKELY {
+          // A static texture by the content it was made from; a copy (or a palette view of
+          // one) by its destination, mapped to the game's address, and its size and format.
+          u64 key = tex.ref->traceKey;
+          if (key == 0) {
+            Hasher copy;
+            copy.update(trace_hash::map_pointer(tex.texObj.data));
+            copy.update(tex.texObj.mWidth);
+            copy.update(tex.texObj.mHeight);
+            copy.update(tex.texObj.mFormat);
+            copy.update(static_cast<u32>(tex.texObj.tlut));
+            key = copy.digest();
+          }
+          traceKey.update(i);
+          traceKey.update(key);
+          traceKey.update(static_cast<u32>(sampler.addressModeU));
+          traceKey.update(static_cast<u32>(sampler.addressModeV));
+          traceKey.update(static_cast<u32>(sampler.magFilter));
+          traceKey.update(static_cast<u32>(sampler.minFilter));
+          traceKey.update(static_cast<u32>(sampler.mipmapFilter));
+          traceKey.update(std::bit_cast<u32>(sampler.lodMinClamp));
+          traceKey.update(std::bit_cast<u32>(sampler.lodMaxClamp));
+          traceKey.update(sampler.maxAnisotropy);
+        }
     } else {
       textureEntry.textureView = sEmptyTextureView.Get();
       samplerEntry.sampler = sEmptySampler.Get();
@@ -566,8 +593,11 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entryCount = textureEntries.size(),
       .entries = textureEntries.data(),
   };
+  const auto ref = gfx::bind_group_ref(textureBindGroupDescriptor);
+  if (trace_hash::g_draws)
+    UNLIKELY { trace_hash::note_bind_group(ref, traceKey.digest() | 2); }
   return {
-      .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
+      .textureBindGroup = ref,
   };
 }
 
@@ -671,10 +701,22 @@ gfx::PsxMode g_psxMode;
 } // namespace aurora::gx
 
 namespace aurora::gfx {
-void set_toon_lighting(bool enabled) noexcept { gx::g_toonLighting = enabled; }
-void set_cutout_hints(bool enabled) noexcept { gx::g_cutoutHints = enabled; }
-void set_bump_mapping(const BumpMapping& settings) noexcept { gx::g_bumpMapping = settings; }
+// These change how the FIFO processor builds pipelines: a deferred frame still being read is
+// finished first (sync_game_thread), so the change starts with the game's next draws.
+void set_toon_lighting(bool enabled) noexcept {
+  sync_game_thread();
+  gx::g_toonLighting = enabled;
+}
+void set_cutout_hints(bool enabled) noexcept {
+  sync_game_thread();
+  gx::g_cutoutHints = enabled;
+}
+void set_bump_mapping(const BumpMapping& settings) noexcept {
+  sync_game_thread();
+  gx::g_bumpMapping = settings;
+}
 void set_psx_mode(const PsxMode& settings) noexcept {
+  sync_game_thread();
   if (gx::g_psxMode.simpleDrawsUnsnapped != settings.simpleDrawsUnsnapped) {
     gx::g_gxState.dirty |= gx::DirtyPipeline;
   }

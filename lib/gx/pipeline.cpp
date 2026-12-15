@@ -67,10 +67,14 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   const auto& resources = gfx::detail::resources();
   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
   const std::array offsets{data.uniformRange.offset};
-  if (!gfx::debug_bind_once(false)) {
+  // A bind group set that repeats the pass's last is skipped (gfx::uniform_bind_repeats):
+  // in Dawn each texture bind group set tracks every texture's usage again.
+  if (!gfx::debug_bind_once(false) &&
+      !gfx::uniform_bind_repeats(resources.uniformBindGroup.Get(), data.uniformRange.offset)) {
     pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
   }
-  if (data.bindGroups.textureBindGroup && !gfx::debug_bind_once(true)) {
+  if (data.bindGroups.textureBindGroup && !gfx::debug_bind_once(true) &&
+      !gfx::texture_bind_repeats(data.bindGroups.textureBindGroup)) {
     pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
     gfx::note_texture_bind();
   }

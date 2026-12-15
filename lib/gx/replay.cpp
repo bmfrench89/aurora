@@ -2922,12 +2922,37 @@ void settle_seams() noexcept {
   };
   // Vertices two strips share: within Near of each other in both ticks (each strip is skinned
   // on its own, so a seam's copies agree only to rounding), found through a grid of Near.
+  //
+  // Vertices with the same place in both ticks and the same half-way place are one Spot, and
+  // seams are looked for between spots: two vertices of one spot cannot part, and every vertex
+  // of a spot answers alike against another's. Pairing the vertices themselves grows with the
+  // square of how many share a place. After session 37's first ship battle (tick 47616 on),
+  // thousands of sprites shrunk to nothing stand at one point, 11,434 vertices in one cell at
+  // 37 spots: 62 million pairs, 1 GB, and seconds a tick.
   constexpr float Near = 2e-3f;
   const auto cell = [](const float* x) {
     return std::array<s32, 3>{static_cast<s32>(std::floor(x[0] / Near)), static_cast<s32>(std::floor(x[1] / Near)),
                               static_cast<s32>(std::floor(x[2] / Near))};
   };
-  absl::flat_hash_map<std::array<s32, 3>, std::vector<std::pair<u32, u32>>> grid;
+  struct Spot {
+    std::array<float, 3> prev;
+    std::array<float, 3> cur;
+    std::array<float, 3> turned;   // half way, for its draws that are rigid
+    std::array<float, 3> straight; // half way, for those that blend straight
+    bool rigid;                    // its draws were rigid to begin with (else turned is straight)
+    s32 nextInCell;
+    s32 firstMember;
+    s32 lastMember;
+  };
+  // A draw of a spot (once each, in draw order), with its first vertex there.
+  struct Member {
+    u32 draw;
+    u32 vertex;
+    s32 next;
+  };
+  std::vector<Spot> spots;
+  std::vector<Member> members;
+  absl::flat_hash_map<std::array<s32, 3>, s32> grid; // cell -> its first spot
   bool anyRigid = false;
   for (u32 i = 0; i < sDraws.size(); ++i) {
     const auto& d = sDraws[i];
@@ -2935,90 +2960,170 @@ void settle_seams() noexcept {
       continue;
     }
     anyRigid = anyRigid || d.rigid;
-    const auto curPositions = arrays(d).second;
+    const auto [prevPositions, curPositions] = arrays(d);
     for (u32 v = 0; v < d.key.vtxCount; ++v) {
-      grid[cell(&(*curPositions)[d.first + v * 3])].emplace_back(i, v);
+      const float* a = &(*prevPositions)[sPrevDraws[d.match].first + v * 3];
+      const float* b = &(*curPositions)[d.first + v * 3];
+      std::array<float, 3> turned;
+      half_way(d, v, turned.data());
+      s32& first = grid.try_emplace(cell(b), -1).first->second;
+      s32 at = first;
+      for (; at >= 0; at = spots[at].nextInCell) {
+        const Spot& spot = spots[at];
+        if (spot.rigid == d.rigid && std::memcmp(spot.cur.data(), b, sizeof(spot.cur)) == 0 &&
+            std::memcmp(spot.prev.data(), a, sizeof(spot.prev)) == 0 && spot.turned == turned) {
+          break;
+        }
+      }
+      if (at < 0) {
+        at = static_cast<s32>(spots.size());
+        spots.push_back({{a[0], a[1], a[2]},
+                         {b[0], b[1], b[2]},
+                         turned,
+                         {0.5f * (a[0] + b[0]), 0.5f * (a[1] + b[1]), 0.5f * (a[2] + b[2])},
+                         d.rigid,
+                         first,
+                         -1,
+                         -1});
+        first = at;
+      }
+      Spot& spot = spots[at];
+      if (spot.lastMember < 0 || members[spot.lastMember].draw != i) {
+        const auto member = static_cast<s32>(members.size());
+        members.push_back({i, v, -1});
+        (spot.lastMember < 0 ? spot.firstMember : members[spot.lastMember].next) = member;
+        spot.lastMember = member;
+      }
     }
   }
   if (!anyRigid) {
     return;
   }
-  const auto position = [&arrays](u32 i, u32 v, bool prev) {
-    const auto& d = sDraws[i];
-    const auto [prevPositions, curPositions] = arrays(d);
-    return prev ? &(*prevPositions)[sPrevDraws[d.match].first + v * 3] : &(*curPositions)[d.first + v * 3];
+  const auto gap = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+    return std::max({std::abs(x[0] - y[0]), std::abs(x[1] - y[1]), std::abs(x[2] - y[2])});
   };
-  const auto within = [](const float* a, const float* b, float tol) {
-    return std::abs(a[0] - b[0]) <= tol && std::abs(a[1] - b[1]) <= tol && std::abs(a[2] - b[2]) <= tol;
+  // Each two spots that are a seam, once, where one can part from the other: both turned, or
+  // one turned and the other straight. Half way a seam's two copies must stay as close as they
+  // are in either tick: a straight blend keeps them so, two different turns do not.
+  struct Seam {
+    u32 a;
+    u32 b;
+    bool turnedBoth;
+    bool turnedA; // a turned, b straight
+    bool turnedB; // b turned, a straight
   };
-  // Each pair of strips' vertices that is a seam, once, where at least one of the strips is rigid.
-  std::vector<std::array<u32, 4>> seams;
-  for (const auto& [at, list] : grid) {
-    for (const auto& [i, v] : list) {
-      if (!sDraws[i].rigid) {
-        continue;
-      }
-      const float* here = position(i, v, false);
-      for (s32 dx = -1; dx <= 1; ++dx) {
-        for (s32 dy = -1; dy <= 1; ++dy) {
-          for (s32 dz = -1; dz <= 1; ++dz) {
-            const auto it = grid.find(std::array<s32, 3>{at[0] + dx, at[1] + dy, at[2] + dz});
-            if (it == grid.end()) {
+  std::vector<Seam> seams;
+  for (u32 a = 0; a < spots.size(); ++a) {
+    const Spot& p = spots[a];
+    if (!p.rigid) {
+      continue;
+    }
+    const auto at = cell(p.cur.data());
+    for (s32 dx = -1; dx <= 1; ++dx) {
+      for (s32 dy = -1; dy <= 1; ++dy) {
+        for (s32 dz = -1; dz <= 1; ++dz) {
+          const auto it = grid.find(std::array<s32, 3>{at[0] + dx, at[1] + dy, at[2] + dz});
+          if (it == grid.end()) {
+            continue;
+          }
+          for (s32 b = it->second; b >= 0; b = spots[b].nextInCell) {
+            const Spot& q = spots[b];
+            if ((q.rigid && static_cast<u32>(b) < a) || gap(p.cur, q.cur) > Near || gap(p.prev, q.prev) > Near) {
               continue;
             }
-            for (const auto& [j, w] : it->second) {
-              if (j == i || (sDraws[j].rigid && j < i) || !within(here, position(j, w, false), Near) ||
-                  !within(position(i, v, true), position(j, w, true), Near)) {
-                continue;
-              }
-              seams.push_back({i, v, j, w});
+            // Allowed: the copies' own gap in either tick, and a ten-thousandth of the distance
+            // (about a tenth of a pixel at 1080 lines). A fixed tolerance (twice Near) let a sail
+            // panel 3.5 units from the camera part its seam by 0.004, a pixel and a half at 1080
+            // lines (the title intro's flyby, tick 1243).
+            const float own = std::max(gap(p.prev, q.prev), gap(p.cur, q.cur));
+            const auto parts = [&](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+              const float far = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+              return gap(x, y) > own + 1e-4f * far + 1e-6f;
+            };
+            const Seam seam{a, static_cast<u32>(b), q.rigid && parts(p.turned, q.turned), parts(p.turned, q.straight),
+                            q.rigid && parts(p.straight, q.turned)};
+            if (seam.turnedBoth || seam.turnedA || seam.turnedB) {
+              seams.push_back(seam);
             }
           }
         }
       }
     }
   }
-  // Half way a seam's two copies must stay as close as they are in either tick: a straight
-  // blend keeps them so, two different turns do not.
   u32 straightened = 0;
+  const auto straighten = [&](const Member& at, const Member& other) {
+    auto& d = sDraws[at.draw];
+    if (sTunables.debug >= 3.f) {
+      Log.info("  draw {} blended straight (n {}, turned {:.1f}deg, at {:.1f},{:.1f},{:.1f}): its vertex {} and draw "
+               "{}'s {} part",
+               at.draw, d.key.vtxCount, d.angle * 57.29578f, d.centroid[0], d.centroid[1], d.centroid[2], at.vertex,
+               other.draw, other.vertex);
+    }
+    d.rigid = false;
+    ++straightened;
+  };
+  // The rigid draws of one spot that part from a straight draw of the other (never a draw from
+  // itself: a strip may cross its own seam).
+  const auto straighten_against = [&](const Spot& turned, const Spot& straight) {
+    std::array<const Member*, 2> still{};
+    size_t count = 0;
+    for (s32 m = straight.firstMember; m >= 0 && count < still.size(); m = members[m].next) {
+      if (!sDraws[members[m].draw].rigid) {
+        still[count++] = &members[m];
+      }
+    }
+    if (count == 0) {
+      return false;
+    }
+    bool any = false;
+    for (s32 m = turned.firstMember; m >= 0; m = members[m].next) {
+      const Member& at = members[m];
+      if (!sDraws[at.draw].rigid) {
+        continue;
+      }
+      const auto* other = still[0]->draw != at.draw ? still[0] : count > 1 ? still[1] : nullptr;
+      if (other != nullptr) {
+        straighten(at, *other);
+        any = true;
+      }
+    }
+    return any;
+  };
   for (bool changed = true; changed;) {
     changed = false;
-    for (const auto& [i, v, j, w] : seams) {
-      if (!sDraws[i].rigid && !sDraws[j].rigid) {
-        continue;
-      }
-      float a[3];
-      float b[3];
-      half_way(sDraws[i], v, a);
-      half_way(sDraws[j], w, b);
-      // Allowed: the copies' own gap in either tick, and a ten-thousandth of the distance
-      // (about a tenth of a pixel at 1080 lines). A fixed tolerance (twice Near) let a sail panel
-      // 3.5 units from the camera part its seam by 0.004, a pixel and a half at 1080 lines
-      // (the title intro's flyby, tick 1243).
-      const auto gap = [](const float* x, const float* y) {
-        return std::max({std::abs(x[0] - y[0]), std::abs(x[1] - y[1]), std::abs(x[2] - y[2])});
-      };
-      const float far = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-      const float tol = std::max(gap(position(i, v, true), position(j, w, true)),
-                                 gap(position(i, v, false), position(j, w, false))) +
-                        1e-4f * far + 1e-6f;
-      if (gap(a, b) <= tol) {
-        continue;
-      }
-      for (const u32 k : {i, j}) {
-        if (sDraws[k].rigid) {
-          if (sTunables.debug >= 3.f) {
-            const auto& d = sDraws[k];
-            Log.info(
-                "  draw {} blended straight (n {}, turned {:.1f}deg, at {:.1f},{:.1f},{:.1f}): its vertex {} and draw "
-                "{}'s {} part by {:.4f}",
-                k, d.key.vtxCount, d.angle * 57.29578f, d.centroid[0], d.centroid[1], d.centroid[2], k == i ? v : w,
-                k == i ? j : i, k == i ? w : v, gap(a, b));
+    for (const auto& seam : seams) {
+      const Spot& p = spots[seam.a];
+      const Spot& q = spots[seam.b];
+      if (seam.turnedBoth) {
+        // Two by two, both of a pair blend straight; what one spot has left over is held
+        // against the other's straight draws below.
+        const auto rigid_from = [&members](s32 m) {
+          while (m >= 0 && !sDraws[members[m].draw].rigid) {
+            m = members[m].next;
           }
-          sDraws[k].rigid = false;
-          ++straightened;
+          return m;
+        };
+        s32 j = q.firstMember;
+        for (s32 m = p.firstMember; m >= 0; m = members[m].next) {
+          const Member& at = members[m];
+          if (!sDraws[at.draw].rigid) {
+            continue;
+          }
+          j = rigid_from(j);
+          const s32 k = j >= 0 && members[j].draw == at.draw ? rigid_from(members[j].next) : j;
+          if (k < 0) {
+            continue;
+          }
+          straighten(at, members[k]);
+          straighten(members[k], at);
           changed = true;
         }
+      }
+      if (seam.turnedA) {
+        changed = straighten_against(p, q) || changed;
+      }
+      if (seam.turnedB) {
+        changed = straighten_against(q, p) || changed;
       }
     }
   }
@@ -3459,7 +3564,14 @@ void append(const u8* data, u32 size) noexcept {
 
 bool replaying() noexcept { return sReplaying; }
 
+namespace {
+std::atomic<GXAuroraReadHook> sReadHook{nullptr};
+} // namespace
+
 void note_read(const void* data, size_t size) noexcept {
+  if (const auto hook = sReadHook.load(std::memory_order_acquire); hook != nullptr && data != nullptr && size != 0) {
+    hook(data, size);
+  }
   if (!sRecording || data == nullptr || size == 0) {
     return;
   }
@@ -4199,6 +4311,7 @@ void aurora_replay_begin_tick() {
   if (!sEnabled) {
     return;
   }
+  aurora::sync_game_thread(); // the tick's start state is read here, not mid-way through a deferred frame
   // The tick's own frame is drawn but not shown when it is replayed (aurora_end_frame_hidden),
   // and its replays draw it again: hold its ops back so that frame can skip its passes.
   if (hidden_frames_skipped()) {
@@ -4269,6 +4382,7 @@ void aurora_replay_close_tick() {
 }
 
 void aurora_end_frame_hidden() {
+  aurora::sync_game_thread();
   // Its pictures are all drawn by the replays, the last at blend 1 (the tick itself), and each
   // replay redraws the tick's copies, so only its uploads are needed. A frame that reads
   // anything back (a depth peek, a capture) is still drawn (gfx/recording.cpp).
@@ -4513,3 +4627,7 @@ bool aurora_replay_set_tunable(const char* name, float value) {
 }
 
 const AuroraReplayStats* aurora_replay_stats() { return &sStats; }
+
+extern "C" GXAuroraReadHook GXAuroraSetReadHook(GXAuroraReadHook hook) {
+  return aurora::gx::replay::sReadHook.exchange(hook, std::memory_order_acq_rel);
+}

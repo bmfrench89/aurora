@@ -279,6 +279,22 @@ struct TextureKeys {
   std::optional<aurora::texture::TextureSourceKey> sourceKey;
 };
 
+// The draw trace's key for a texture made from this content (trace_hash.hpp).
+uint64_t trace_key(const TextureContentKey& key) noexcept {
+  Hasher hasher;
+  hasher.update(key.textureHash.low64);
+  hasher.update(key.textureHash.high64);
+  hasher.update(key.width);
+  hasher.update(key.height);
+  hasher.update(key.format);
+  hasher.update(key.mipCount);
+  hasher.update(key.tlutHash.low64);
+  hasher.update(key.tlutHash.high64);
+  hasher.update(key.tlutFormat);
+  hasher.update(key.tlutEntries);
+  return hasher.digest() | 1; // never 0, which means none
+}
+
 TextureKeys hash_texture_source(const GXTexObj_& obj, const GXTlutObj_* tlut, bool buildSourceKey) {
   ZoneScoped;
   const size_t textureBytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
@@ -522,6 +538,9 @@ bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> 
   }
   handle = std::move(replacement->handle);
   replacementId = replacement->id;
+  if (handle && handle->traceKey == 0) {
+    handle->traceKey = replacementId ^ 0x5265706C61636500ull; // "Replace"
+  }
   if (handle) {
     ++s_stats.replacementHits;
   }
@@ -649,6 +668,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
       const size_t sourceBytes = texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
       handle = gfx::new_static_texture_2d(obj.width(), obj.height(), obj.mip_count(), obj.format(),
                                           {static_cast<const uint8_t*>(obj.data), sourceBytes}, false, nameStr);
+      handle->traceKey = trace_key(keys->contentKey);
       ++s_stats.misses;
       s_stats.uploadBytes += texture_handle_size(handle);
       cache_content_texture(std::move(keys->contentKey), handle);
@@ -707,6 +727,7 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
                                           {converted.data.data(), converted.data.size()}, false,
                                           "GX Static Palette Texture");
       handle->hasArbitraryMips = converted.hasArbitraryMips;
+      handle->traceKey = trace_key(keys->contentKey);
       ++s_stats.misses;
       s_stats.uploadBytes += texture_handle_size(handle);
       cache_content_texture(std::move(keys->contentKey), handle);

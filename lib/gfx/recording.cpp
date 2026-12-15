@@ -15,12 +15,15 @@
 #include "../gx/fifo.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
+#include "../gx/replay.hpp"
+#include "../gx/trace_hash.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
 #include "../window.hpp"
 
 #include <array>
+#include <bit>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -556,7 +559,117 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   });
 }
 
+// The draw trace (aurora_gx_trace_begin): what a sealed pass draws, into the frame's hash.
+// Pointers and object handles are left out (they change from run to run); textures enter
+// through their bind group's key (gx::build_bind_groups).
+size_t sTraceStorageDone = 0;
+const FramePacket* sTraceStoragePacket = nullptr;
+uint64_t sTraceStorageFrame = 0;
+
+template <typename T>
+void trace_range(const ByteBuffer& buffer, const T& range) {
+  using namespace gx::trace_hash;
+  update_draws(range.size);
+  if (range.size != 0 && static_cast<size_t>(range.offset) + range.size <= buffer.size()) {
+    update_draws(buffer.data() + range.offset, range.size);
+  }
+}
+
+void trace_pass(const FramePacket& frame, const RenderPass& pass) {
+  using namespace gx::trace_hash;
+  update_draws(0x50415353u); // "PASS"
+  update_draws(pass.colorAttachmentCount);
+  for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
+    const auto& c = pass.colorAttachments[i];
+    update_draws(static_cast<u32>(c.format));
+    update_draws(c.size.width);
+    update_draws(c.size.height);
+    update_draws(std::bit_cast<u32>(c.clearValue[0]));
+    update_draws(std::bit_cast<u32>(c.clearValue[1]));
+    update_draws(std::bit_cast<u32>(c.clearValue[2]));
+    update_draws(std::bit_cast<u32>(c.clearValue[3]));
+    update_draws(static_cast<u32>(c.loadOp));
+    update_draws(static_cast<u8>(c.clear));
+  }
+  update_draws(static_cast<u8>(pass.hasDepth));
+  update_draws(static_cast<u8>(pass.clearDepth));
+  update_draws(std::bit_cast<u32>(pass.clearDepthValue));
+  update_draws(static_cast<u8>(static_cast<bool>(pass.resolveTarget)));
+  update_draws(static_cast<u32>(pass.resolveFormat));
+  update_draws(static_cast<u32>(pass.resolveSourceFormat));
+  update_draws(pass.resolveRect);
+  update_draws(static_cast<u8>(static_cast<bool>(pass.snapshotColorDst)));
+  update_draws(static_cast<u8>(static_cast<bool>(pass.snapshotDepthDst)));
+  update_draws(static_cast<u8>(pass.discardable));
+  update_draws(static_cast<u32>(pass.paletteConvs.size()));
+  // Storage (vertex arrays, fog tables) is shared between draws: what was pushed since the
+  // last pass.
+  // Packets are recycled slots, so a new frame is told by its id as well as its packet.
+  if (sTraceStoragePacket != &frame || sTraceStorageFrame != frame.frameId ||
+      sTraceStorageDone > frame.storage.size()) {
+    sTraceStoragePacket = &frame;
+    sTraceStorageFrame = frame.frameId;
+    sTraceStorageDone = 0;
+  }
+  update_draws(frame.storage.data() + sTraceStorageDone, frame.storage.size() - sTraceStorageDone);
+  sTraceStorageDone = frame.storage.size();
+  for (const auto& command : pass.commands) {
+    update_draws(static_cast<u32>(command.type));
+    switch (command.type) {
+    case CommandType::SetViewport: {
+      const auto& v = command.data.setViewport;
+      for (const float f : {v.left, v.top, v.width, v.height, v.znear, v.zfar}) {
+        update_draws(std::bit_cast<u32>(f));
+      }
+      break;
+    }
+    case CommandType::SetScissor:
+      update_draws(command.data.setScissor);
+      break;
+    case CommandType::Draw: {
+      const auto& draw = command.data.draw;
+      if (draw.encoder == encode_draw<gx::render, gx::DrawData>) {
+        auto payload = draw.payload;
+        const auto& d = inline_payload<gx::DrawData>(payload.data());
+        update_draws(u8{1});
+        update_draws(d.pipeline);
+        update_draws(bind_group_key(d.bindGroups.textureBindGroup));
+        trace_range(frame.verts, d.vertRange);
+        trace_range(frame.indices, d.idxRange);
+        trace_range(frame.uniforms, d.uniformRange);
+        update_draws(d.immediateData);
+        update_draws(d.vtxCount);
+        update_draws(d.indexCount);
+        update_draws(d.instanceCount);
+        update_draws(d.dstAlpha);
+      } else if (draw.encoder == encode_draw<clear::render, clear::DrawData>) {
+        auto payload = draw.payload;
+        const auto& d = inline_payload<clear::DrawData>(payload.data());
+        update_draws(u8{2});
+        update_draws(d.pipeline);
+        for (const double c : {d.color.r, d.color.g, d.color.b, d.color.a}) {
+          update_draws(std::bit_cast<u64>(c));
+        }
+        update_draws(std::bit_cast<u32>(d.depth));
+        update_draws(d.rect);
+      } else {
+        update_draws(u8{3}); // another renderer's draw (the port's own passes)
+      }
+      break;
+    }
+    case CommandType::CustomDraw:
+      update_draws(command.data.customDraw.type);
+      update_draws(command.data.customDraw.payloadSize);
+      break;
+    case CommandType::DebugMarker:
+      break;
+    }
+  }
+}
+
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
+  if (gx::trace_hash::g_draws && !gx::replay::replaying())
+    UNLIKELY { trace_pass(frame, frame.renderPasses[passIndex]); }
   seal_pass(frame, passIndex);
   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::RenderPass, passIndex));
@@ -980,9 +1093,13 @@ void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   renderPass.paletteConvs.push_back(std::move(req));
 }
 
-bool is_offscreen() noexcept { return g_recorder.inOffscreen; }
+bool is_offscreen() noexcept {
+  sync_game_thread();
+  return g_recorder.inOffscreen;
+}
 
 bool has_normal_attachment() noexcept {
+  sync_game_thread();
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "has_normal_attachment called outside of a frame");
   const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
   for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
@@ -994,6 +1111,7 @@ bool has_normal_attachment() noexcept {
 }
 
 RenderTargetLayout get_render_target_layout() noexcept {
+  sync_game_thread();
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout called outside of a frame");
   return current_render_passes()[g_recorder.currentRenderPass].target_layout();
 }
@@ -1249,6 +1367,7 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
 }
 
 Range push_uniform(const uint8_t* data, size_t length) {
+  sync_game_thread();
   ZoneScoped;
   if (!check_recording("push_uniform")) {
     return {};
@@ -1257,6 +1376,7 @@ Range push_uniform(const uint8_t* data, size_t length) {
 }
 
 Range push_storage(const uint8_t* data, size_t length) {
+  sync_game_thread();
   ZoneScoped;
   if (!check_recording("push_storage")) {
     return {};

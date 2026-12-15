@@ -183,6 +183,11 @@ extern AuroraConfig g_config;
 extern uint32_t g_sdlCustomEventsStart;
 extern char g_gameName[4];
 
+// Called by game-facing gfx and gx functions that read or change what the FIFO processor
+// records: on the game's thread, a frame ended with aurora_end_frame_deferred is finished
+// first, so the call sees the state the game left (lib/aurora.cpp).
+void sync_game_thread() noexcept;
+
 template <typename T>
 class ArrayRef {
 public:
@@ -296,8 +301,14 @@ public:
     append(&obj, sizeof(T));
   }
 
+  // Appends `size` zero bytes. resize's zeroing covers only memory it newly allocates, and
+  // frame buffers are reused, so the bytes are cleared here: padding between ranges would
+  // otherwise keep an earlier frame's bytes (which --trace-gx's draw hash saw).
   void append_zeroes(size_t size) {
-    resize(m_length + size, true);
+    resize(m_length + size, false);
+    if (size != 0) {
+      std::memset(m_data + m_length, 0, size);
+    }
     m_length += size;
   }
 

@@ -21,6 +21,7 @@
 #include "shader_info.hpp"
 #include "texture.hpp"
 #include "trace_2d.hpp"
+#include "trace_hash.hpp"
 
 #include <tracy/Tracy.hpp>
 
@@ -160,6 +161,45 @@ struct DrawCache {
 };
 DrawCache sDrawCache;
 
+// The pipelines this frame's draws used, most recent first. A draw whose state changed
+// usually goes back to a pipeline drawn with moments before (sprites alternating with
+// text, say); a hit skips the shader info and the pipeline cache's two hashes and lock.
+// Cleared with the draw cache each frame, so the pipeline cache still sees every
+// pipeline once a frame (its first-used frame and priority promotion).
+struct PipelineMemo {
+  uint64_t targetLayoutKey = 0;
+  PipelineConfig config{};
+  ShaderInfo shaderInfo{};
+  gfx::PipelineRef pipelineRef{};
+};
+constexpr size_t kPipelineMemoSize = 8;
+std::array<PipelineMemo, kPipelineMemoSize> sPipelineMemo;
+size_t sPipelineMemoCount = 0;
+
+// Fills config's shader info and pipeline from the memo or, on a miss, the pipeline cache.
+void resolve_pipeline_memo(DrawCache& cache, uint64_t targetLayoutKey) noexcept {
+  for (size_t i = 0; i < sPipelineMemoCount; ++i) {
+    const auto& memo = sPipelineMemo[i];
+    if (memo.targetLayoutKey == targetLayoutKey && std::memcmp(&memo.config, &cache.config, sizeof(PipelineConfig)) == 0) {
+      cache.shaderInfo = memo.shaderInfo;
+      cache.pipelineRef = memo.pipelineRef;
+      if (i != 0) {
+        std::rotate(sPipelineMemo.begin(), sPipelineMemo.begin() + static_cast<ptrdiff_t>(i),
+                    sPipelineMemo.begin() + static_cast<ptrdiff_t>(i + 1));
+      }
+      return;
+    }
+  }
+  cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
+  cache.pipelineRef = gfx::pipeline_ref(cache.config);
+  if (sPipelineMemoCount < kPipelineMemoSize) {
+    ++sPipelineMemoCount;
+  }
+  std::move_backward(sPipelineMemo.begin(), sPipelineMemo.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount - 1),
+                     sPipelineMemo.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount));
+  sPipelineMemo[0] = {targetLayoutKey, cache.config, cache.shaderInfo, cache.pipelineRef};
+}
+
 FogRangeLutKey fog_range_lut_key() noexcept {
   const auto& state = g_gxState.fog;
   const f32 logicalWidth = std::max(g_gxState.logicalViewport.width, 1.f);
@@ -229,7 +269,20 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
 
+static ProcessResult process_commands(const u8* data, u32 size) noexcept;
+
 ProcessResult process(const u8* data, u32 size) noexcept {
+  if (trace_hash::g_stream)
+    UNLIKELY {
+      trace_hash::stream_begin(data);
+      const ProcessResult result = process_commands(data, size);
+      trace_hash::stream_end(result.bytesProcessed);
+      return result;
+    }
+  return process_commands(data, size);
+}
+
+static ProcessResult process_commands(const u8* data, u32 size) noexcept {
   ZoneScoped;
   ByteReader reader{{data, size}};
 
@@ -522,8 +575,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     populate_pipeline_config(cache.config, prim, fmt);
     cache.expandMask = sDrawExpandMask;
     sPipelineFloatArrays = floatArrays;
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
-    cache.pipelineRef = gfx::pipeline_ref(cache.config);
+    resolve_pipeline_memo(cache, targetLayoutKey);
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
@@ -952,6 +1004,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     g_gxState.dirty |= DirtyUniform;
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
     const u32 attrIdx = subCmd - GX_AURORA_LOAD_ARRAYBASE + GX_VA_POS;
+    trace_hash::stream_pointer(reader.offset());
     const u64 arrayAddr = reader.read<u64>();
     const u32 arraySize = reader.read<u32>();
     const bool le = reader.read<u8>() == 1;
@@ -973,6 +1026,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const auto texMapId = reader.read<u8>();
     CHECK(texMapId < MaxTextures, "invalid texture map id {}", texMapId);
     auto& slot = g_gxState.loadedTextures[texMapId];
+    trace_hash::stream_pointer(reader.offset());
     const auto newData = reinterpret_cast<const void*>(reader.read<u64>());
     const u32 newWidth = reader.read<u32>();
     const u32 newHeight = reader.read<u32>();
@@ -984,6 +1038,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     } else {
       newFlags &= ~1u;
     }
+    trace_hash::stream_skip(reader.offset(), 2 * sizeof(u32));
     const u32 newTexObjId = reader.read<u32>();
     const u32 newTexDataVersion = reader.read<u32>();
     if (slot.data != newData || slot.mWidth != newWidth || slot.mHeight != newHeight ||
@@ -1007,9 +1062,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     const auto idx = reader.read<u8>();
     CHECK(idx < MaxTluts, "invalid tlut slot {}", idx);
     auto& slot = g_gxState.loadedTluts[idx];
+    trace_hash::stream_pointer(reader.offset());
     const auto newData = reinterpret_cast<const void*>(reader.read<u64>());
     const auto newFormat = static_cast<GXTlutFmt>(reader.read<u32>());
     const u16 newNumEntries = reader.read<u16>();
+    trace_hash::stream_skip(reader.offset(), 2 * sizeof(u32));
     const u32 newTlutObjId = reader.read<u32>();
     const u32 newTlutDataVersion = reader.read<u32>();
     const u8 newFlags = slot.flags & ~0x80u; // Reset no-cache flag
@@ -1055,6 +1112,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     reader.skip(1); // mipmap is not implemented, but remains part of the command payload
     g_gxState.texCopyDstWide = true;
   } else if (subCmd == GX_AURORA_LOAD_COPY_DEST) {
+    trace_hash::stream_pointer(reader.offset());
     g_gxState.texCopyDest = reinterpret_cast<const void*>(reader.read<u64>());
   } else if (subCmd == GX_AURORA_REQUEST_DEPTH_SNAPSHOT) {
     if (!replay::replaying()) {
@@ -1073,16 +1131,19 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     gfx::end_offscreen();
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
+    trace_hash::stream_skip(reader.offset(), sizeof(u32));
     const u32 id = reader.read<u32>();
     if (!replay::replaying()) { // the first decode evicted it
       evict_texture_object(id);
     }
   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {
+    trace_hash::stream_skip(reader.offset(), sizeof(u32));
     const u32 id = reader.read<u32>();
     if (!replay::replaying()) {
       evict_tlut_object(id);
     }
   } else if (subCmd == GX_AURORA_DESTROY_COPY_TEX) {
+    trace_hash::stream_pointer(reader.offset());
     const auto* dest = reinterpret_cast<const void*>(reader.read<u64>());
     if (!replay::replaying()) {
       evict_copy_texture(dest);
@@ -1152,6 +1213,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     replay::on_view(has ? view.data() : nullptr);
   } else if (subCmd == GX_AURORA_REPLAY_TASK) {
+    trace_hash::stream_pointer(reader.offset());
     replay::on_task(reader.read<u64>());
   } else if (subCmd == GX_AURORA_SET_BACKDROP_HINT) {
     const bool backdrop = reader.read<u8>() != 0;
@@ -1167,6 +1229,7 @@ void handle_aurora(ByteReader& reader) noexcept {
 }
 
 void clear_draw_cache() noexcept {
+  sPipelineMemoCount = 0;
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};

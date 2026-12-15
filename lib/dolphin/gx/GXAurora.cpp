@@ -102,3 +102,13 @@ void GXRestoreFrameBuffer() {
   GX_WRITE_AURORA(GX_AURORA_END_OFFSCREEN);
   aurora::gx::fifo::publish();
 }
+
+void GXAuroraHoldPublish(GXBool hold) { aurora::gx::fifo::hold_publish(hold != GX_FALSE); }
+
+void GXAuroraWaitPublishedPolling(void) { aurora::gx::fifo::wait_published_polling(); }
+
+GXBool GXAuroraPublishedRead(void) { return aurora::gx::fifo::published_processed() ? GX_TRUE : GX_FALSE; }
+
+GXBool GXAuroraOnFifoThread(void) { return aurora::gx::fifo::on_worker_thread() ? GX_TRUE : GX_FALSE; }
+
+GXAuroraDrainHook GXAuroraSetDrainHook(GXAuroraDrainHook hook) { return aurora::gx::fifo::set_drain_hook(hook); }

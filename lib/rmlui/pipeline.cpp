@@ -1024,6 +1024,8 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     }
   }
 
+  gfx::forget_bind_groups();
+
   if (data.hasBlendConstant != 0) {
     const wgpu::Color color{data.blendConstant[0], data.blendConstant[1], data.blendConstant[2], data.blendConstant[3]};
     pass.SetBlendConstant(&color);

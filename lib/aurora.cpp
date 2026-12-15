@@ -28,6 +28,10 @@
 #include <SDL3/SDL_filesystem.h>
 #include <magic_enum.hpp>
 
+#include <atomic>
+#include <optional>
+#include <thread>
+
 #include "system_info.hpp"
 #include "tracy/Tracy.hpp"
 
@@ -206,8 +210,87 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   };
 }
 
+#ifdef AURORA_ENABLE_GX
+// Frames ended with aurora_end_frame_deferred: the FIFO processor reads frame N while the game
+// writes frame N+1, and frame N's draw list is finished (gfx::finish, gfx::end_frame) at the
+// game's next frame end or the first drain before it, whichever comes first. The game's
+// thread only. g_frameWaiting: the game began a frame while one was pending, so the next
+// frame's recording opens when the pending one is finished.
+struct PendingFrame {
+  bool present = true;
+  uint64_t target = 0;
+  imgui::DrawData imguiDrawData;
+};
+std::optional<PendingFrame> g_pending;
+std::atomic_bool g_pendingActive{false};
+bool g_gfxOpen = false;
+bool g_frameWaiting = false;
+AuroraFrameHook g_frameHook = nullptr;
+std::atomic<std::thread::id> g_gameThread{};
+
+void submit_frame(bool present, imgui::DrawData imguiDrawData) noexcept;
+
+// Every command of the frame has been processed: its draw list is finished and handed on.
+void close_frame(bool present, imgui::DrawData imguiDrawData) noexcept {
+  gx::fifo::end_frame();
+  gx::texture::end_frame();
+  gfx::finish();
+  submit_frame(present, std::move(imguiDrawData));
+  g_gfxOpen = false;
+}
+
+bool open_frame() noexcept {
+  if (!gfx::begin_frame()) {
+    return false;
+  }
+  gx::fifo::begin_frame();
+  g_gfxOpen = true;
+  return true;
+}
+
+// Finishes the pending frame, if any, and opens the frame the game is writing if it began.
+void complete_pending() noexcept {
+  if (!g_pending) {
+    return;
+  }
+  ZoneScopedN("Complete deferred frame");
+  PendingFrame frame = std::move(*g_pending);
+  g_pending.reset();
+  g_pendingActive.store(false, std::memory_order_relaxed);
+  // Drains while it is finished (the hooks') must not hand the next frame's commands over.
+  gx::fifo::set_publish_blocked(true);
+  gx::fifo::wait_frame(frame.target);
+  if (g_frameHook != nullptr) {
+    g_frameHook(AURORA_FRAME_DECODED);
+  }
+  close_frame(frame.present, std::move(frame.imguiDrawData));
+  if (g_frameHook != nullptr) {
+    g_frameHook(AURORA_FRAME_ENDED);
+  }
+  gx::fifo::set_publish_blocked(false);
+  if (g_frameWaiting) {
+    g_frameWaiting = false;
+    if (!open_frame()) {
+      Log.warn("Could not begin the frame after a deferred one; its commands are dropped");
+    }
+  }
+}
+
+// A frame whose recording could not open: its commands and overlay are dropped.
+void drop_frame() noexcept {
+  gx::fifo::drain();
+  gx::fifo::clear_buffer();
+  (void)imgui::freeze();
+}
+#endif
+
 void shutdown() noexcept {
 #ifdef AURORA_ENABLE_GX
+  if (g_pending) {
+    gx::fifo::wait_frame(g_pending->target); // read, not shown
+    g_pending.reset();
+    g_pendingActive.store(false, std::memory_order_relaxed);
+  }
   gx::fifo::shutdown();
   gfx::render_worker::synchronize();
 #ifdef AURORA_ENABLE_RMLUI
@@ -233,9 +316,11 @@ const AuroraEvent* update() noexcept {
   return window::poll_events();
 }
 
+
 bool begin_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  g_gameThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
   {
     if (!window::is_presentable()) {
       webgpu::release_surface();
@@ -253,10 +338,13 @@ bool begin_frame() noexcept {
   }
 
   imgui::new_frame(window::get_window_size());
-  if (!gfx::begin_frame()) {
+  if (g_pending) {
+    g_frameWaiting = true; // opened once the pending frame is finished
+    return true;
+  }
+  if (!open_frame()) {
     return false;
   }
-  gx::fifo::begin_frame();
 #endif
   return true;
 }
@@ -264,12 +352,35 @@ bool begin_frame() noexcept {
 void end_frame(bool present = true) noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  complete_pending();
+  if (!g_gfxOpen) {
+    drop_frame();
+    return;
+  }
   gx::fifo::drain();
-  gx::fifo::end_frame();
-  gx::texture::end_frame();
-  gfx::finish();
   auto imguiDrawData = imgui::freeze();
+  close_frame(present, std::move(imguiDrawData));
+#endif
+}
 
+#ifdef AURORA_ENABLE_GX
+void end_frame_deferred(bool present) noexcept {
+  ZoneScoped;
+  complete_pending();
+  if (!g_gfxOpen) {
+    drop_frame();
+    return;
+  }
+  PendingFrame frame;
+  frame.present = present;
+  frame.imguiDrawData = imgui::freeze();
+  frame.target = gx::fifo::publish_frame();
+  gx::fifo::set_pending_frame_hook([] { complete_pending(); });
+  g_pending = std::move(frame);
+  g_pendingActive.store(true, std::memory_order_relaxed);
+}
+
+void submit_frame(bool present, imgui::DrawData imguiDrawData) noexcept {
   const auto& presentSource = webgpu::present_source();
   const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                                            webgpu::g_graphicsConfig.surfaceConfiguration.height,
@@ -440,10 +551,18 @@ void end_frame(bool present = true) noexcept {
     TracyPlot("aurora: lastStorageSize", static_cast<int64_t>(stats.lastStorageSize));
     TracyPlot("aurora: lastTextureUploadSize", static_cast<int64_t>(stats.lastTextureUploadSize));
   });
+}
+#endif
+} // namespace
 
+void sync_game_thread() noexcept {
+#ifdef AURORA_ENABLE_GX
+  if (g_pendingActive.load(std::memory_order_relaxed) &&
+      g_gameThread.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    complete_pending();
+  }
 #endif
 }
-} // namespace
 } // namespace aurora
 
 // C API bindings
@@ -455,6 +574,35 @@ const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
 void aurora_end_frame_present(bool present) { aurora::end_frame(present); }
+void aurora_end_frame_deferred(bool present) {
+#ifdef AURORA_ENABLE_GX
+  aurora::end_frame_deferred(present);
+#else
+  aurora::end_frame(present);
+#endif
+}
+void aurora_complete_frame() {
+#ifdef AURORA_ENABLE_GX
+  aurora::complete_pending();
+#endif
+}
+bool aurora_frame_pending() {
+#ifdef AURORA_ENABLE_GX
+  return aurora::g_pending.has_value();
+#else
+  return false;
+#endif
+}
+AuroraFrameHook aurora_set_frame_hook(AuroraFrameHook hook) {
+#ifdef AURORA_ENABLE_GX
+  const auto previous = aurora::g_frameHook;
+  aurora::g_frameHook = hook;
+  return previous;
+#else
+  (void)hook;
+  return nullptr;
+#endif
+}
 SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
 AuroraWindowSize aurora_get_window_size() {
   return aurora::window::get_sdl_window() != nullptr ? aurora::window::get_window_size() : AuroraWindowSize{};

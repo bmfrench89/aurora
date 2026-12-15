@@ -134,6 +134,21 @@ void aurora_end_frame();
 // aurora_end_frame, presenting the frame only when present is true (a hidden frame is
 // drawn and submitted, so its EFB copies and captures happen, but never shown).
 void aurora_end_frame_present(bool present);
+// The frame's end without waiting for the FIFO processor: the frame's commands are handed to
+// it whole, and the game's next frame is written while it reads them. The frame is finished
+// (its draw list submitted, and shown when present is true) at the game's next frame end or
+// the first drain before it (GXDrawDone, a wait for the FIFO, a gfx call that reads what it
+// records), or by aurora_complete_frame. Any memory the frame's commands point at must keep
+// its bytes until then: the caller guards it.
+void aurora_end_frame_deferred(bool present);
+void aurora_complete_frame();
+bool aurora_frame_pending();
+// Called on the game's thread as a deferred frame is finished: once the FIFO processor has
+// read all of it (AURORA_FRAME_DECODED, before its draw list is finished) and once it is
+// submitted (AURORA_FRAME_ENDED). The hook must not drain. Returns the previous hook.
+enum { AURORA_FRAME_DECODED = 0, AURORA_FRAME_ENDED = 1 };
+typedef void (*AuroraFrameHook)(int phase);
+AuroraFrameHook aurora_set_frame_hook(AuroraFrameHook hook);
 
 void aurora_set_log_level(AuroraLogLevel level);
 void aurora_set_pause_on_focus_lost(bool value);

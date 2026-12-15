@@ -451,8 +451,8 @@ static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
 }
 
 template <typename Config>
-static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persist) {
-  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+static void remember_pipeline_config(ShaderType type, const Config& config, HashType cacheKey, uint32_t firstFrameUsed,
+                                     bool persist) {
   bool changed = false;
   {
     std::lock_guard lock{g_pipelineMutex};
@@ -542,17 +542,28 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, NewPipelineCallbac
   return runtimeKey;
 }
 
+// configKey is xxh3_hash(config, type), the key remember_pipeline_config files it under.
+static PipelineRef resolve_pipeline(const gx::PipelineConfig& config, HashType configKey,
+                                    const RenderTargetLayout& layout, PipelinePriority priority) {
+  const auto runtimeKey = xxh3_hash(layout.key, configKey);
+  return find_pipeline_impl(runtimeKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+}
+
 static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
                                     PipelinePriority priority) {
-  const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
-  return find_pipeline_impl(runtimeKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+  return resolve_pipeline(config, xxh3_hash(config, static_cast<HashType>(type)), layout, priority);
+}
+
+static PipelineRef resolve_pipeline(const clear::PipelineConfig& config, HashType configKey,
+                                    const RenderTargetLayout& layout, PipelinePriority priority) {
+  const auto runtimeKey = xxh3_hash(layout.key, configKey);
+  return find_pipeline_impl(
+      runtimeKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; }, priority);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
                                     const RenderTargetLayout& layout, PipelinePriority priority) {
-  const auto runtimeKey = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(type)));
-  return find_pipeline_impl(
-      runtimeKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; }, priority);
+  return resolve_pipeline(config, xxh3_hash(config, static_cast<HashType>(type)), layout, priority);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
@@ -1058,7 +1069,7 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
       continue;
     }
 
-    remember_pipeline_config(type, config, firstFrameUsed, false);
+    remember_pipeline_config(type, config, xxh3_hash(config, static_cast<HashType>(type)), firstFrameUsed, false);
     ++acceptedRows;
   }
 
@@ -1116,18 +1127,21 @@ static void stop_pipeline_cache_writer() {
 }
 
 PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout) {
-  remember_pipeline_config(ShaderType::Clear, config, current_frame(), true);
-  return resolve_pipeline(ShaderType::Clear, config, layout, PipelinePriority::Normal);
+  const auto configKey = xxh3_hash(config, static_cast<HashType>(ShaderType::Clear));
+  remember_pipeline_config(ShaderType::Clear, config, configKey, current_frame(), true);
+  return resolve_pipeline(config, configKey, layout, PipelinePriority::Normal);
 }
 
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout) {
-  remember_pipeline_config(ShaderType::GX, config, current_frame(), true);
-  return resolve_pipeline(ShaderType::GX, config, layout, PipelinePriority::Normal);
+  const auto configKey = xxh3_hash(config, static_cast<HashType>(ShaderType::GX));
+  remember_pipeline_config(ShaderType::GX, config, configKey, current_frame(), true);
+  return resolve_pipeline(config, configKey, layout, PipelinePriority::Normal);
 }
 
 #ifdef AURORA_ENABLE_RMLUI
 PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
-  remember_pipeline_config(ShaderType::Rml, config, 0, true);
+  remember_pipeline_config(ShaderType::Rml, config, xxh3_hash(config, static_cast<HashType>(ShaderType::Rml)), 0,
+                           true);
   return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking);
 }
 #endif

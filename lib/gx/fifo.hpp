@@ -96,6 +96,32 @@ void finish_draw() noexcept;
 // Makes commands written so far available to the FIFO processor.
 void publish() noexcept;
 
+// While held, publish() and finish_draw() hand the worker nothing; holding first publishes
+// what was written before it. drain() releases the hold, after running the drain hook.
+void hold_publish(bool hold) noexcept;
+// Waits until the worker has processed every published command, leaving held ones held
+// (no drain hook, no publish).
+void wait_published();
+// wait_published without the futex wait: a spin and short sleeps, for a fault handler.
+void wait_published_polling() noexcept;
+// Whether the worker has processed everything published.
+bool published_processed() noexcept;
+// Whether the caller is the FIFO processor's thread.
+bool on_worker_thread() noexcept;
+void (*set_drain_hook(void (*hook)()) noexcept)();
+
+// The frame's end without waiting for the worker (aurora_end_frame_deferred): runs the drain
+// hook, releases the hold, closes the frame (publish() hands nothing until begin_frame) and
+// hands the worker every command written, in a buffer of their own, so the next frame's
+// commands are written while it reads them. Returns the stream position the worker is done
+// with the frame at (wait_frame).
+uint64_t publish_frame() noexcept;
+void wait_frame(uint64_t target) noexcept;
+// Called at the start of every drain, to finish a frame publish_frame handed over first.
+void set_pending_frame_hook(void (*hook)()) noexcept;
+// While set, drain() only waits for what is published.
+void set_publish_blocked(bool blocked) noexcept;
+
 using DrawDoneCallback = void (*)();
 DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept;
 

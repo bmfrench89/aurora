@@ -36,6 +36,10 @@ namespace {
 constexpr Module Log{"aurora::gfx"};
 WGPURenderPipeline g_currentPipeline = nullptr;
 bool g_indexBufferBound = false;
+// What the pass last set at groups 1 and 2 for gx draws (uniform_bind_repeats).
+WGPUBindGroup g_uniformGroup = nullptr;
+uint32_t g_uniformOffset = 0;
+BindGroupRef g_textureGroup = 0;
 std::atomic<uint64_t> g_pipelineBinds{0};
 std::atomic<uint64_t> g_textureBinds{0};
 std::atomic<uint64_t> g_gxDraws{0};
@@ -150,6 +154,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   ZoneScoped;
   g_currentPipeline = nullptr;
   g_indexBufferBound = false;
+  forget_bind_groups();
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
 #endif
@@ -206,6 +211,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
       }
       g_currentPipeline = nullptr;
       g_indexBufferBound = false;
+      forget_bind_groups();
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
@@ -497,6 +503,39 @@ void bind_index_buffer(const wgpu::RenderPassEncoder& pass) {
 }
 
 void forget_index_buffer() { g_indexBufferBound = false; }
+
+namespace {
+bool bind_group_rebind() {
+  static const bool rebind = [] {
+    const char* env = std::getenv("AURORA_BIND_GROUP_REBIND");
+    return env != nullptr && env[0] == '1';
+  }();
+  return rebind;
+}
+} // namespace
+
+bool uniform_bind_repeats(WGPUBindGroup group, uint32_t offset) {
+  if (group == g_uniformGroup && offset == g_uniformOffset && group != nullptr && !bind_group_rebind()) {
+    return true;
+  }
+  g_uniformGroup = group;
+  g_uniformOffset = offset;
+  return false;
+}
+
+bool texture_bind_repeats(BindGroupRef group) {
+  if (group == g_textureGroup && group != 0 && !bind_group_rebind()) {
+    return true;
+  }
+  g_textureGroup = group;
+  return false;
+}
+
+void forget_bind_groups() {
+  g_uniformGroup = nullptr;
+  g_uniformOffset = 0;
+  g_textureGroup = 0;
+}
 
 void note_texture_bind() noexcept { g_textureBinds.fetch_add(1, std::memory_order_relaxed); }
 void note_gx_draw(uint64_t vertices) noexcept {

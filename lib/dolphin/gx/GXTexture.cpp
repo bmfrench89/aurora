@@ -2,6 +2,7 @@
 #include "__gx.h"
 
 #include "../../gfx/texture.hpp"
+#include "../../gx/texture.hpp"
 #include "dolphin/gx/GXAurora.h"
 
 #include <algorithm>
@@ -140,6 +141,20 @@ void GXInitTexObjData(GXTexObj* obj_, const void* data) {
   auto* obj = reinterpret_cast<GXTexObj_*>(obj_);
   obj->data = data;
   ++obj->texDataVersion;
+}
+
+u32 GXNewTexObjId() { return next_tex_obj_id(); }
+
+void GXSetTexObjIdentity(GXTexObj* obj_, u32 id, u32 version) {
+  auto* obj = reinterpret_cast<GXTexObj_*>(obj_);
+  obj->texObjId = id;
+  obj->texDataVersion = version;
+}
+
+u32 GXGetTexObjSourceSize(const GXTexObj* obj_) {
+  const auto* obj = reinterpret_cast<const GXTexObj_*>(obj_);
+  return static_cast<u32>(
+      aurora::gx::texture::texture_source_size(obj->format(), obj->width(), obj->height(), obj->mip_count()));
 }
 
 void GXInitTexObjWrapMode(GXTexObj* obj_, GXTexWrapMode wrapS, GXTexWrapMode wrapT) {
@@ -322,6 +337,14 @@ void GXInitTlutObjData(GXTlutObj* obj_, const void* data) {
   auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
   obj->data = data;
   ++obj->tlutDataVersion;
+}
+
+u32 GXNewTlutObjId() { return next_tlut_obj_id(); }
+
+void GXSetTlutObjIdentity(GXTlutObj* obj_, u32 id, u32 version) {
+  auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
+  obj->tlutObjId = id;
+  obj->tlutDataVersion = version;
 }
 
 void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {

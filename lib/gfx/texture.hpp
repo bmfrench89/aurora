@@ -43,6 +43,9 @@ struct TextureRef {
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
+  // What the texture was made from, for the draw trace (aurora_gx_trace_begin): its content
+  // key for a static texture, its id for a replacement; 0 for a copy or render target.
+  uint64_t traceKey = 0;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

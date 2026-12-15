@@ -47,6 +47,18 @@ void aurora_enable_vsync(bool enabled);
 // earlier one (see command_processor.cpp). Call before the frame it should apply to.
 void aurora_gx_merge_small_draws(bool enabled);
 
+// Per-frame hashes for proving a change draws the same thing (skies-eternal fork change; off
+// until aurora_gx_trace_begin). The stream hash covers every byte the decoder reads from the
+// FIFO, with each host pointer in it replaced by mapper's address for it (0 when it has
+// none) and aurora's object ids and data versions left out. The draw hash covers each render
+// pass the decoder seals: targets, clears, viewports, scissors, and per GX draw the pipeline,
+// each bound texture's content key and sampler, and the vertex, index, uniform and storage
+// bytes it reads. aurora_gx_trace_take, after aurora_end_frame, gives the frame's two hashes
+// (0 for one not taken) and starts the next frame's. mapper is called on the FIFO thread.
+typedef uint32_t (*AuroraTraceMapper)(const void* host);
+void aurora_gx_trace_begin(AuroraTraceMapper mapper, bool stream, bool draws);
+void aurora_gx_trace_take(uint64_t* stream, uint64_t* draws);
+
 // Frame replay, for frame rates above the game's own (skies-eternal, decision 0019 fork
 // change; off by default, and nothing below runs until aurora_replay_enable(true)).
 //

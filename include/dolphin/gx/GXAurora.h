@@ -2,6 +2,7 @@
 #define DOLPHIN_GXAURORA_H
 
 #include <dolphin/types.h>
+#include <dolphin/gx/GXStruct.h>
 
 #if __cplusplus
 extern "C" {
@@ -180,6 +181,54 @@ void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht);
  * replayed frames carry it. Off until called.
  */
 void GXSetBackdropHint(u8 backdrop);
+
+// A primitive's vertex data, already in the FIFO's big-endian byte order, in one copy:
+// the same bytes as GXParam1u32 per word and GXParam1u8 per trailing byte.
+void GXParamData(const void* data, u32 size);
+
+/**
+ * Texture and TLUT object identity. Aurora caches a texture under its object's id and data
+ * version, and an object initialised again gets a new id, so its texture is found again by
+ * hashing its whole content. A caller that knows an object's state and memory are the same
+ * as an earlier object's may give it that object's identity, and the cached texture is
+ * reused as it is. GXNewTexObjId and GXNewTlutObjId take a fresh id from the counter
+ * GXInitTexObj and GXInitTlutObj use. GXGetTexObjSourceSize is the number of bytes from the
+ * object's data that make up the texture (all its mip levels): the range whose content an
+ * identity stands for.
+ */
+u32 GXNewTexObjId(void);
+void GXSetTexObjIdentity(GXTexObj* obj, u32 id, u32 version);
+u32 GXGetTexObjSourceSize(const GXTexObj* obj);
+u32 GXNewTlutObjId(void);
+void GXSetTlutObjIdentity(GXTlutObj* obj, u32 id, u32 version);
+
+/**
+ * A debugging hook the FIFO processor calls, on its own thread, with each range of game
+ * memory it reads by pointer: vertex and matrix arrays, textures and TLUTs. Returns the
+ * previous hook.
+ */
+typedef void (*GXAuroraReadHook)(const void* data, size_t size);
+GXAuroraReadHook GXAuroraSetReadHook(GXAuroraReadHook hook);
+
+/**
+ * Holding back draws until memory they point at is final. GXAuroraHoldPublish(GX_TRUE) hands
+ * the FIFO processor what was written before it; while it holds, the processor is handed no further commands (so it reads nothing they point
+ * at) until the next drain: GXDrawDone, the frame's end, or any other wait for the FIFO.
+ * Every drain first calls the drain hook, on the thread that drains, then releases the hold
+ * and hands the processor everything written. Both are for the game's thread only. Returns
+ * the previous hook.
+ */
+void GXAuroraHoldPublish(GXBool hold);
+/**
+ * Waits until the FIFO processor has read every command handed to it, by polling (no lock,
+ * no futex), so a fault handler can call it. GXAuroraPublishedRead says whether it has.
+ */
+void GXAuroraWaitPublishedPolling(void);
+GXBool GXAuroraPublishedRead(void);
+/** Whether the caller is the FIFO processor's own thread (which must not wait for itself). */
+GXBool GXAuroraOnFifoThread(void);
+typedef void (*GXAuroraDrainHook)(void);
+GXAuroraDrainHook GXAuroraSetDrainHook(GXAuroraDrainHook hook);
 
 void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp);
 

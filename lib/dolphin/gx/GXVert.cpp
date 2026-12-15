@@ -244,6 +244,26 @@ void GXCmd1u16(const u16 x) { aurora::gx::fifo::write_u16(x); }
 void GXCmd1u32(const u32 x) { aurora::gx::fifo::write_u32(x); }
 void GXCmd1u64(const u64 x) { aurora::gx::fifo::write_u64(x); }
 
+// A primitive's vertex bytes, already in the FIFO's big-endian order, in one copy
+// (skies-eternal fork change): the same bytes as a GXParam1u32 per word and a GXParam1u8
+// per trailing byte. Recording into a display list keeps that word-by-word path, so a list
+// that fills its buffer keeps exactly what those calls would have kept.
+void GXParamData(const void* data, u32 size) {
+  const auto* bytes = static_cast<const u8*>(data);
+  if (!aurora::gx::fifo::in_display_list())
+    LIKELY {
+      aurora::gx::fifo::write_data(bytes, size);
+      return;
+    }
+  u32 i = 0;
+  for (; i + 4 <= size; i += 4) {
+    aurora::gx::fifo::write_data(bytes + i, 4);
+  }
+  for (; i < size; ++i) {
+    aurora::gx::fifo::write_u8(bytes[i]);
+  }
+}
+
 void GXParam1u8(const u8 x) { aurora::gx::fifo::write_u8(x); }
 void GXParam1u16(const u16 x) { aurora::gx::fifo::write_u16(x); }
 void GXParam1u32(const u32 x) { aurora::gx::fifo::write_u32(x); }
