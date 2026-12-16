@@ -1,5 +1,6 @@
 #include "gx/texture.hpp"
 
+#include "gx/replay.hpp"
 #include "gfx/tex_palette_conv.hpp"
 #include "gfx/texture_convert.hpp"
 #include "gfx/texture_replacement.hpp"
@@ -133,3 +134,8 @@ std::string build_texture_replacement_name(const aurora::texture::TextureSourceK
   return "test texture";
 }
 } // namespace aurora::gfx::texture_replacement
+
+// Frame replay is off in these tests.
+namespace aurora::gx::replay {
+void note_read(const void*, size_t) noexcept {}
+} // namespace aurora::gx::replay

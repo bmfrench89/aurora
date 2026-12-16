@@ -14,9 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # No macOS: its builds are local only (Endymion, 2026-12-15). GitHub's hosted Macs
+        # were never free when a run asked for one.
         os:
           - ubuntu-latest
-          - macos-latest
           - windows-latest
         build_type:
           - RelWithDebInfo
@@ -38,10 +39,6 @@ jobs:
             libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev \
             libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev libdecor-0-dev \
             liburing-dev
-
-      - name: Install dependencies (macOS)
-        if: ${{ matrix.os == 'macos-latest' }}
-        run: brew install sdl3
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.10

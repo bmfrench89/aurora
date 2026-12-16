@@ -294,7 +294,8 @@ TEST_F(GxTextureCacheTest, ObjectAgingKeepsContentEntry) {
   std::array<uint8_t, 16> pixels{};
   const auto obj = make_texture(pixels.data(), 1);
   const auto first = texture::resolve_static_texture(obj);
-  for (uint64_t i = 0; i <= texture::ObjectCacheIdleFrames; ++i) {
+  // The sweep runs every ObjectCacheSweepInterval frames.
+  for (uint64_t i = 0; i <= texture::ObjectCacheIdleFrames + texture::ObjectCacheSweepInterval; ++i) {
     texture::end_frame();
   }
 

@@ -140,6 +140,7 @@ TEST_F(GXFifoTest, CommandsAfterFinalDrawRemainPendingUntilDrain) {
   GXPosition3u8(3, 4, 5);
   GXPosition3u8(6, 7, 8);
   GXEnd();
+  aurora::gx::fifo::publish(); // a lone draw waits for its batch to fill
 
   const std::array<u8, 5> trailingBpWrite{GX_LOAD_BP_REG, 0x41, 0x12, 0x34, 0x56};
   aurora::gx::fifo::write_data(trailingBpWrite.data(), trailingBpWrite.size());

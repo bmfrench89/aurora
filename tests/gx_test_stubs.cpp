@@ -13,7 +13,11 @@
 #include "gfx/texture.hpp"
 #include "gfx/texture_replacement.hpp"
 #include "gx/pipeline.hpp"
+#include "gx/replay.hpp"
 #include "gx/shader_info.hpp"
+#include "gx/texture.hpp"
+#include "gx/trace_2d.hpp"
+#include "gx/trace_hash.hpp"
 #include "internal.hpp"
 #include "webgpu/gpu.hpp"
 
@@ -57,6 +61,8 @@ bool g_dualSourceBlendingSupported = false;
 // --- GXState ---
 namespace aurora::gx {
 GXState g_gxState{};
+gfx::BumpMapping g_bumpMapping;
+gfx::PsxMode g_psxMode;
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept {}
 } // namespace aurora::gx
 
@@ -71,6 +77,8 @@ const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.t
 namespace texture {
 void invalidate_bindings() noexcept {}
 uint64_t current_bind_generation() noexcept { return 1; }
+size_t texture_source_size(u32, u32, u32, u32) noexcept { return 0; }
+size_t tlut_source_size(u16) noexcept { return 0; }
 } // namespace texture
 void evict_texture_object(u32 texObjId) noexcept {
   for (auto& obj : g_gxState.loadedTextures) {
@@ -319,3 +327,37 @@ void aurora::gfx::push_debug_group(std::string) {}
 void push_debug_group(const char*) {}
 void pop_debug_group() {}
 void aurora::gfx::insert_debug_marker(std::string) {}
+
+// --- Frame replay and traces: off, so draws pass through unchanged ---
+namespace aurora::gx::replay {
+bool capturing() noexcept { return false; }
+void append(const u8*, u32) noexcept {}
+bool replaying() noexcept { return false; }
+void fail(const char*) noexcept {}
+void note_read(const void*, size_t) noexcept {}
+const u8* vertices(GXPrimitive, GXVtxFmt, u16, u32, const u8* data) noexcept { return data; }
+bool crossfade(Crossfade&) noexcept { return false; }
+void note_draw_textures() noexcept {}
+const void* array_bytes(GXAttr, GXVtxFmt, AttrArray& array, u32& size) noexcept {
+  array.replayType = 0xFF;
+  size = array.size;
+  return array.data;
+}
+void on_view(const float*) noexcept {}
+void on_task(u64) noexcept {}
+void before_uniform(GXPrimitive, GXVtxFmt, u16) noexcept {}
+void after_uniform() noexcept {}
+} // namespace aurora::gx::replay
+
+namespace aurora::gx::trace_2d {
+bool enabled() noexcept { return false; }
+void draw(GXPrimitive, GXVtxFmt, u16, u32, const u8*) noexcept {}
+} // namespace aurora::gx::trace_2d
+
+namespace aurora::gx::trace_hash {
+bool g_stream = false;
+void stream_begin(const u8*) noexcept {}
+void stream_pointer(size_t) noexcept {}
+void stream_skip(size_t, size_t) noexcept {}
+void stream_end(size_t) noexcept {}
+} // namespace aurora::gx::trace_hash
