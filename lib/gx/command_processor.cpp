@@ -700,6 +700,31 @@ struct VtxDescOverride {
   VtxDescOverride& operator=(const VtxDescOverride&) = delete;
 };
 
+// Copies `len` bytes that do not overlap, without a call for the few bytes of an attribute.
+static inline void copy_small(u8* dst, const u8* src, u32 len) noexcept {
+  if (len > 16) {
+    std::memcpy(dst, src, len);
+  } else if (len >= 8) {
+    u64 a;
+    u64 b;
+    std::memcpy(&a, src, 8);
+    std::memcpy(&b, src + len - 8, 8);
+    std::memcpy(dst, &a, 8);
+    std::memcpy(dst + len - 8, &b, 8);
+  } else if (len >= 4) {
+    u32 a;
+    u32 b;
+    std::memcpy(&a, src, 4);
+    std::memcpy(&b, src + len - 4, 4);
+    std::memcpy(dst, &a, 4);
+    std::memcpy(dst + len - 4, &b, 4);
+  } else if (len > 0) {
+    dst[0] = src[0];
+    dst[len / 2] = src[len / 2];
+    dst[len - 1] = src[len - 1];
+  }
+}
+
 static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertices,
                                         ByteBuffer& out) noexcept {
   ExpandedDraw result;
@@ -751,49 +776,72 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
       newSize += sources[t].elemBytes - (g_gxState.vtxDesc[GX_VA_TEX0 + t] == GX_INDEX8 ? 1 : 2);
     }
   }
+  // A vertex's layout is the same for the whole draw, so it is worked out once: runs of
+  // attributes the stream carries as they are, copied as one, and the expanded coordinates
+  // between them. (Worked out for every vertex, with a call for each attribute's size and
+  // a memcpy for each, this was a quarter of the FIFO thread in a busy scene on an AYN Thor.)
+  struct Step {
+    u32 len = 0;        // the stream's bytes: copied as they are, or an expanded coordinate's index
+    s8 t = -1;          // the expanded coordinate, or -1 for bytes copied as they are
+    bool index16 = false;
+    u32 stride = 0;     // the expanded coordinate's array stride
+  };
+  std::array<Step, GX_VA_TEX7 - GX_VA_PNMTXIDX + 1> steps{};
+  size_t stepCount = 0;
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto type = g_gxState.vtxDesc[i];
+    if (type == GX_NONE) {
+      continue;
+    }
+    const auto attr = static_cast<GXAttr>(i);
+    const auto& attrFmt = vtxFmt.attrs[i];
+    u32 len;
+    if (type == GX_DIRECT) {
+      len = comp_type_size(attr, attrFmt.type) * comp_cnt_count(attr, attrFmt.cnt);
+    } else {
+      const bool nbt3 = i == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
+      len = type == GX_INDEX8 ? (nbt3 ? 3 : 1) : (nbt3 ? 6 : 2);
+    }
+    const int t = i - GX_VA_TEX0;
+    if (t >= 0 && (result.mask & (1u << t))) {
+      steps[stepCount++] = Step{len, static_cast<s8>(t), type == GX_INDEX16, g_gxState.arrays[i].stride};
+    } else if (stepCount > 0 && steps[stepCount - 1].t < 0) {
+      steps[stepCount - 1].len += len;
+    } else {
+      steps[stepCount++] = Step{len, -1, false, 0};
+    }
+  }
   out.clear();
   out.append_zeroes(size_t(newSize) * vtxCount);
   u8* dst = out.data();
   const u8* src = vertices;
   for (u16 v = 0; v < vtxCount; ++v) {
-    for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
-      const auto type = g_gxState.vtxDesc[i];
-      if (type == GX_NONE) {
+    for (size_t s = 0; s < stepCount; ++s) {
+      const Step& step = steps[s];
+      if (step.t < 0) {
+        copy_small(dst, src, step.len);
+        dst += step.len;
+        src += step.len;
         continue;
       }
-      const auto attr = static_cast<GXAttr>(i);
-      const auto& attrFmt = vtxFmt.attrs[i];
-      u32 len;
-      if (type == GX_DIRECT) {
-        len = comp_type_size(attr, attrFmt.type) * comp_cnt_count(attr, attrFmt.cnt);
-      } else {
-        const bool nbt3 = i == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
-        len = type == GX_INDEX8 ? (nbt3 ? 3 : 1) : (nbt3 ? 6 : 2);
+      const auto& source = sources[step.t];
+      const u32 index = step.index16 ? (u32(src[0]) << 8 | src[1]) : src[0];
+      const u32 at = index * step.stride;
+      if (at + source.elemBytes > source.size) {
+        return {}; // an index past its array: leave the draw as the game made it
       }
-      const int t = i - GX_VA_TEX0;
-      if (t >= 0 && (result.mask & (1u << t))) {
-        const auto& source = sources[t];
-        const u32 index = type == GX_INDEX8 ? src[0] : (u32(src[0]) << 8 | src[1]);
-        const u32 at = index * g_gxState.arrays[i].stride;
-        if (at + source.elemBytes > source.size) {
-          return {}; // an index past its array: leave the draw as the game made it
-        }
-        const u8* elem = source.bytes + at;
-        if (source.swap) {
-          for (u32 c = 0; c < source.elemBytes; c += source.compSize) {
-            for (u32 b = 0; b < source.compSize; ++b) {
-              dst[c + b] = elem[c + source.compSize - 1 - b];
-            }
+      const u8* elem = source.bytes + at;
+      if (source.swap) {
+        for (u32 c = 0; c < source.elemBytes; c += source.compSize) {
+          for (u32 b = 0; b < source.compSize; ++b) {
+            dst[c + b] = elem[c + source.compSize - 1 - b];
           }
-        } else {
-          std::memcpy(dst, elem, source.elemBytes);
         }
-        dst += source.elemBytes;
       } else {
-        std::memcpy(dst, src, len);
-        dst += len;
+        copy_small(dst, elem, source.elemBytes);
       }
-      src += len;
+      dst += source.elemBytes;
+      src += step.len;
     }
   }
   return result;

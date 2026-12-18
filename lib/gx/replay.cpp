@@ -10,20 +10,27 @@
 #include "fifo.hpp"
 #include "gx.hpp"
 #include "texture.hpp"
+#include "../thread.hpp"
 
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
@@ -288,6 +295,13 @@ struct Tunables {
   // before it, whichever pass took them, so a run of still scenery picks up again past draws new
   // in view (match_draws).
   float runFromStill = 1.f;
+  // Non-zero logs, every 300 ticks, how many rigid fits were solved and how many the turn bound
+  // left unsolved (turn_below), and how settle_seams filled its grid; 2 also solves the fits the
+  // bound left and fills every cell of the grid, beside the short ways, and logs each place where
+  // the two disagree (there should be none: both are exact).
+  float fitCheck = 0.f;
+  // Threads beside the game's that share the rigid fits and the turned-window tests (Helpers).
+  float fitThreads = 2.f;
 };
 
 bool sEnabled = false;
@@ -353,6 +367,7 @@ float sCrossWeight = 1.f;
 // The first decode's records by the hash of their key and matrices: a replay recomputes
 // the hash from the same state and finds its record without relying on build order.
 absl::flat_hash_map<u64, u32> sCurrentByHash;
+std::vector<u8> sHashScratch; // vertices: a recorded draw's bytes gathered for a hash
 // Game memory the tick's first decode read, as [begin, end) ranges: noted while
 // recording (deduplicated), sorted and merged when the tick closes.
 std::vector<std::pair<uintptr_t, uintptr_t>> sReads;
@@ -444,28 +459,43 @@ Key current_key(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   };
 }
 
+// The bytes are gathered and hashed at once with XXH3: FNV a byte at a time over these 2 KB was
+// a thirteenth of the game thread's time with 2,400 draws a tick (the intro's Valuan throne
+// room, on an AYN Thor). The hash only finds a record within the tick (sCurrentByHash).
 u64 state_hash(const Key& key) noexcept {
+  using State = std::remove_cvref_t<decltype(g_gxState)>;
+  constexpr size_t Size = sizeof(Key::posArray) + sizeof(u32) * 5 + MaxPnMtx * sizeof(PnMtx::pos) +
+                          sizeof(State::proj) + sizeof(State::projType) + sizeof(State::colorRegs) +
+                          sizeof(State::kcolors) +
+                          MaxColorChannels * (sizeof(ColorChannelState::matColor) + sizeof(ColorChannelState::ambColor)) +
+                          sizeof(FogState::color) + sizeof(float) * 3 + sizeof(State::texMtxs) +
+                          sizeof(State::ptTexMtxs);
   const auto& state = g_gxState;
-  u64 h = 0xCBF29CE484222325ull;
-  h = fnv(h, &key.posArray, sizeof(key.posArray));
-  h = fnv(h, &key.posDesc, sizeof(u32) * 5);
+  std::array<u8, Size> bytes;
+  size_t at = 0;
+  const auto put = [&bytes, &at](const void* data, size_t size) {
+    std::memcpy(bytes.data() + at, data, size);
+    at += size;
+  };
+  put(&key.posArray, sizeof(key.posArray));
+  put(&key.posDesc, sizeof(u32) * 5);
   for (const auto& mtx : state.pnMtx) {
-    h = fnv(h, &mtx.pos, sizeof(mtx.pos));
+    put(&mtx.pos, sizeof(mtx.pos));
   }
-  h = fnv(h, &state.proj, sizeof(state.proj));
-  h = fnv(h, &state.projType, sizeof(state.projType));
+  put(&state.proj, sizeof(state.proj));
+  put(&state.projType, sizeof(state.projType));
   // The colours too: two builds with the same matrices and other colours are two records.
-  h = fnv(h, state.colorRegs.data(), sizeof(state.colorRegs));
-  h = fnv(h, state.kcolors.data(), sizeof(state.kcolors));
+  put(state.colorRegs.data(), sizeof(state.colorRegs));
+  put(state.kcolors.data(), sizeof(state.kcolors));
   for (const auto& chan : state.colorChannelState) {
-    h = fnv(h, &chan.matColor, sizeof(chan.matColor));
-    h = fnv(h, &chan.ambColor, sizeof(chan.ambColor));
+    put(&chan.matColor, sizeof(chan.matColor));
+    put(&chan.ambColor, sizeof(chan.ambColor));
   }
-  h = fnv(h, &state.fog.color, sizeof(state.fog.color));
-  h = fnv(h, &state.fog.a, sizeof(float) * 3);
-  h = fnv(h, state.texMtxs.data(), sizeof(state.texMtxs));
-  h = fnv(h, state.ptTexMtxs.data(), sizeof(state.ptTexMtxs));
-  return h;
+  put(&state.fog.color, sizeof(state.fog.color));
+  put(&state.fog.a, sizeof(float) * 3);
+  put(state.texMtxs.data(), sizeof(state.texMtxs));
+  put(state.ptTexMtxs.data(), sizeof(state.ptTexMtxs));
+  return XXH3_64bits(bytes.data(), at);
 }
 
 void save_matrices(Matrices& out) noexcept {
@@ -1260,12 +1290,194 @@ bool largest_eigenvector(std::array<std::array<double, 4>, 4> a, std::array<doub
   return true;
 }
 
+// The largest eigenvalue of a symmetric 3x3 matrix, in closed form (Smith, 1961).
+double largest_eigenvalue3(const double c[3][3]) noexcept {
+  const double p1 = c[0][1] * c[0][1] + c[0][2] * c[0][2] + c[1][2] * c[1][2];
+  const double q = (c[0][0] + c[1][1] + c[2][2]) / 3.0;
+  const double d0 = c[0][0] - q;
+  const double d1 = c[1][1] - q;
+  const double d2 = c[2][2] - q;
+  const double p2 = d0 * d0 + d1 * d1 + d2 * d2 + 2.0 * p1;
+  if (p2 <= 0.0) {
+    return q;
+  }
+  const double p = std::sqrt(p2 / 6.0);
+  const double b00 = d0 / p, b11 = d1 / p, b22 = d2 / p;
+  const double b01 = c[0][1] / p, b02 = c[0][2] / p, b12 = c[1][2] / p;
+  const double det = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
+  return q + 2.0 * p * std::cos(std::acos(std::clamp(0.5 * det, -1.0, 1.0)) / 3.0);
+}
+
+// Whether the best rotation of a set of points onto another (each about its centre, paired
+// point by point: Horn's fit, as fit_rigid and the turned-window test in match_draws make it)
+// surely turns less than `angle` radians, found without solving for it. e0 is what no turn
+// leaves, the sum of |a - b|^2, and caa the sum of a a^T, a the first set's points less their
+// centre.
+//
+// The best rotation R leaves at most e0 (no turn is one of those it beats), so |RA - A| <=
+// |RA - B| + |B - A| <= 2 sqrt(e0) over all the points together. A turn by t about an axis u
+// moves each point by 2 sin(t/2) times its distance from the axis, so 4 sin^2(t/2) times the
+// sum of the points' squared distances from u is at most 4 e0. That sum is the spread (the
+// trace of caa) less u^T caa u, at least the spread less caa's largest eigenvalue: so
+// sin^2(t/2) <= e0 / (spread - largest). The test asks for half that, for rounding's sake.
+// Points on a line (nothing across any axis) are left to the fit.
+//
+// On an AYN Thor (Snapdragon 8 Gen 2) the fits were a fifth of the game thread's time with
+// 2,400 draws a tick (the Valuan throne room in the intro), at 60 pictures a second: almost
+// none of them turn by the 3 degrees a rigid fit needs, or the 100 a turned window does.
+//
+// The largest eigenvalue is first bounded by Gershgorin's circles (no eigenvalue of a symmetric
+// matrix exceeds the largest row's diagonal plus the rest of the row's sizes), which settles
+// most draws without the closed form's arc cosine and cosine.
+struct TurnBound {
+  explicit TurnBound(double angle) noexcept : on(angle > 0.0) {
+    const double s = std::sin(0.5 * std::min(angle, 3.14159265358979));
+    half2 = 0.5 * s * s;
+  }
+  bool on;
+  double half2 = 0.0; // half of sin^2(angle/2)
+};
+
+bool turn_below(double e0, const double caa[3][3], const TurnBound& bound) noexcept {
+  if (!bound.on) {
+    return false;
+  }
+  const double spread = caa[0][0] + caa[1][1] + caa[2][2];
+  double gershgorin = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    gershgorin = std::max(gershgorin, caa[i][i] + std::abs(caa[i][(i + 1) % 3]) + std::abs(caa[i][(i + 2) % 3]));
+  }
+  const double roughly = spread - std::min(gershgorin, spread);
+  if (roughly > 1e-6 * spread && e0 < bound.half2 * roughly) {
+    return true;
+  }
+  const double across = spread - largest_eigenvalue3(caa);
+  if (!(across > 1e-6 * spread)) {
+    return false;
+  }
+  return e0 < bound.half2 * across;
+}
+
+// fitcheck: what the fits and the seams did since the last log.
+struct FitCounts {
+  u64 solved = 0;     // fits solved for
+  u64 skipped = 0;    // fits turn_below settled (fitcheck=2 solves them too, to check)
+  u64 wrong = 0;      // fitcheck=2: of those, ones whose turn was not below after all
+  u64 seamTicks = 0;  // ticks with a rigid draw to settle
+  u64 narrow = 0;     // ... of those, ticks whose grid was filled only round the rigid draws
+  u64 vertices = 0;   // vertices put in the grid
+  u64 allVertices = 0;   // vertices of the draws that settle, on ticks with a rigid draw
+  u64 rigidVertices = 0; // ... of those, rigid draws' vertices
+  u64 seamWrong = 0;  // fitcheck=2: narrow ticks whose draws settled otherwise than with every cell filled
+  u32 ticks = 0;
+};
+FitCounts sFitCounts;
+
+// What one run of fits did, kept apart per helper and added to sFitCounts after.
+struct FitTally {
+  u64 solved = 0;
+  u64 skipped = 0;
+  u64 wrong = 0;
+  void add_to(FitCounts& counts) const noexcept {
+    counts.solved += solved;
+    counts.skipped += skipped;
+    counts.wrong += wrong;
+  }
+};
+
+// Work split by draw over a few threads, the caller's among them. A draw's rigid fit and a
+// window's turn are each worked out from the tick's records alone and written to their own
+// slot, so whichever thread takes them, the results are the same. On an AYN Thor the game's
+// thread fitted alone while five of the eight cores sat idle. fitthreads=0: the caller only.
+class Helpers {
+public:
+  // Calls work(begin, end) over [0, count) in pieces of `chunk`, on the caller and the helpers,
+  // and returns once every piece is done.
+  void run(size_t count, size_t chunk, const std::function<void(size_t, size_t)>& work) {
+    const unsigned wanted = static_cast<unsigned>(std::clamp(sTunables.fitThreads, 0.f, 7.f));
+    if (wanted == 0 || count <= chunk) {
+      work(0, count);
+      return;
+    }
+    while (mThreads.size() < wanted) {
+      mThreads.emplace_back(thread::Options{.name = "Aurora fits", .affinity = thread::Affinity::SharedCache},
+                            [this](std::stop_token token) { help(token); });
+    }
+    const auto job = std::make_shared<Job>(work, count, chunk);
+    {
+      std::lock_guard lock{mMutex};
+      mJob = job;
+      ++mGeneration;
+    }
+    mWake.notify_all();
+    take(*job);
+    std::unique_lock lock{mMutex};
+    mDone.wait(lock, [&] { return job->left.load(std::memory_order_acquire) == 0; });
+    mJob.reset();
+  }
+
+private:
+  struct Job {
+    Job(const std::function<void(size_t, size_t)>& work, size_t count, size_t chunk)
+    : work(work), count(count), chunk(chunk), left((count + chunk - 1) / chunk) {}
+    std::function<void(size_t, size_t)> work;
+    size_t count;
+    size_t chunk;
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> left; // pieces not yet done
+  };
+
+  void take(Job& job) {
+    for (;;) {
+      const size_t begin = job.next.fetch_add(job.chunk, std::memory_order_relaxed);
+      if (begin >= job.count) {
+        return; // a helper that woke late finds nothing left, and never calls work
+      }
+      job.work(begin, std::min(begin + job.chunk, job.count));
+      if (job.left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard lock{mMutex};
+        mDone.notify_all();
+      }
+    }
+  }
+
+  void help(std::stop_token token) {
+    u64 seen = 0;
+    for (;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::unique_lock lock{mMutex};
+        if (!mWake.wait(lock, token, [&] { return mGeneration != seen; })) {
+          return;
+        }
+        seen = mGeneration;
+        job = mJob;
+      }
+      if (job) {
+        take(*job);
+      }
+    }
+  }
+
+  std::mutex mMutex;
+  std::condition_variable_any mWake;
+  std::condition_variable mDone;
+  std::shared_ptr<Job> mJob;
+  u64 mGeneration = 0;
+  std::vector<thread::Thread> mThreads; // last: stopped and joined first
+};
+
+Helpers& helpers() {
+  static Helpers instance;
+  return instance;
+}
+
 // Whether a paired draw turned as a rigid body from its match, and if so about what: the
 // best rotation of its positions about their centre (Horn's quaternion method), accepted
 // when what it leaves unexplained is small against the draw's spread and the turn is big
 // enough to matter. The turn and the move together are a screw: a rotation about an axis
 // through `pivot`, and a slide along it, which a picture blends by angle.
-void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
+void fit_rigid(DrawRecord& cur, const DrawRecord& prev, const TurnBound& bound, FitTally& tally) noexcept {
   cur.rigid = false;
   const u32 n = cur.key.vtxCount;
   if (sTunables.rigid <= 0.f || n < 3) {
@@ -1286,7 +1498,9 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
     cb[c] /= n;
   }
   double sxy[3][3] = {};
+  double caa[3][3] = {};
   double spread = 0.0;
+  double e0 = 0.0;
   for (u32 v = 0; v < n; ++v) {
     double a[3];
     double b[3];
@@ -1294,15 +1508,28 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
       a[c] = pa[v * 3 + c] - ca[c];
       b[c] = pb[v * 3 + c] - cb[c];
       spread += a[c] * a[c];
+      e0 += (a[c] - b[c]) * (a[c] - b[c]);
     }
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
         sxy[i][j] += a[i] * b[j];
+        caa[i][j] += a[i] * a[j];
       }
     }
   }
   if (spread < 1e-12) {
     return;
+  }
+  const double minAngle = sTunables.rigidMin * 3.14159265358979 / 180.0;
+  // A turn too small to count is not solved for (turn_below; bound is for minAngle).
+  const bool below = turn_below(e0, caa, bound);
+  if (below) {
+    ++tally.skipped;
+    if (sTunables.fitCheck < 2.f) {
+      return;
+    }
+  } else {
+    ++tally.solved;
   }
   const double xx = sxy[0][0], xy = sxy[0][1], xz = sxy[0][2];
   const double yx = sxy[1][0], yy = sxy[1][1], yz = sxy[1][2];
@@ -1328,7 +1555,13 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
   }
   const double half = std::acos(std::min(1.0, q[0]));
   const double angle = 2.0 * half;
-  if (angle < sTunables.rigidMin * 3.14159265358979 / 180.0 || angle > 175.0 * 3.14159265358979 / 180.0) {
+  if (below && !(angle < minAngle)) {
+    if (tally.wrong++ < 20) {
+      Log.error("fitcheck: a fit turn_below passed turned {:.4f} deg (n {}, e0 {:.6g}, spread {:.6g})",
+                angle * 57.29578, n, e0, spread);
+    }
+  }
+  if (angle < minAngle || angle > 175.0 * 3.14159265358979 / 180.0) {
     return;
   }
   const double sinHalf = std::sin(half);
@@ -2191,6 +2424,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       rigidOk[i] = 1;
     }
     const double minAngle = sTunables.snapTurn * 3.14159265358979 / 180.0;
+    const TurnBound windowBound{minAngle};
     std::vector<char> snap(n, 0);
     // A window that turned: its turn and its centres before and now (as fitted), the middle of
     // the draws it explains and how far from that middle they lie now. A draw's move is the
@@ -2224,95 +2458,151 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
         return std::sqrt(err) <= std::max(0.5 * std::sqrt(moved), 0.02);
       }
     };
+    // Each window's turn, shared out (Helpers): each is worked out from the tick's records alone.
+    // What a turned window then takes, in the draw order, follows below.
+    struct Window {
+      bool turned = false;
+      M3 rot{};
+      std::array<double, 3> ca{};
+      std::array<double, 3> cb{};
+      double angle = 0.0;
+      double residual = 0.0;
+      double spread = 0.0;
+      int count = 0;
+    };
+    std::vector<Window> windows(n);
+    std::mutex tallyMutex;
+    helpers().run(n, 64, [&](size_t begin, size_t end) {
+      FitTally tally;
+      for (ptrdiff_t i = static_cast<ptrdiff_t>(begin); i < static_cast<ptrdiff_t>(end); ++i) {
+        if (!rigidOk[i]) {
+          continue;
+        }
+        const ptrdiff_t lo = std::max<ptrdiff_t>(0, i - half);
+        const ptrdiff_t hi = std::min<ptrdiff_t>(static_cast<ptrdiff_t>(n) - 1, i + half);
+        const auto in = [&](ptrdiff_t k) { return rigidOk[k] && sDraws[k].view == sDraws[i].view; };
+        double ca[3] = {};
+        double cb[3] = {};
+        int count = 0;
+        for (ptrdiff_t k = lo; k <= hi; ++k) {
+          if (in(k)) {
+            for (int c = 0; c < 3; ++c) {
+              ca[c] += before[k][c];
+              cb[c] += sDraws[k].centroid[c];
+            }
+            ++count;
+          }
+        }
+        if (count < 6) {
+          continue;
+        }
+        for (int c = 0; c < 3; ++c) {
+          ca[c] /= count;
+          cb[c] /= count;
+        }
+        double sxy[3][3] = {};
+        double caa[3][3] = {};
+        double spread = 0.0;
+        double e0 = 0.0;
+        for (ptrdiff_t k = lo; k <= hi; ++k) {
+          if (in(k)) {
+            double a[3];
+            double b[3];
+            for (int c = 0; c < 3; ++c) {
+              a[c] = before[k][c] - ca[c];
+              b[c] = sDraws[k].centroid[c] - cb[c];
+              spread += b[c] * b[c];
+              e0 += (a[c] - b[c]) * (a[c] - b[c]);
+            }
+            for (int x = 0; x < 3; ++x) {
+              for (int y = 0; y < 3; ++y) {
+                sxy[x][y] += a[x] * b[y];
+                caa[x][y] += a[x] * a[y];
+              }
+            }
+          }
+        }
+        // Moves under a few thousandths of the distance from the camera are rounding.
+        const double far2 = cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2];
+        if (spread / count <= 1e-5 * far2) {
+          continue;
+        }
+        // A turn under snapTurn is not solved for (turn_below).
+        const bool below = turn_below(e0, caa, windowBound);
+        if (below) {
+          ++tally.skipped;
+          if (sTunables.fitCheck < 2.f) {
+            continue;
+          }
+        } else {
+          ++tally.solved;
+        }
+        const double xx = sxy[0][0], xy = sxy[0][1], xz = sxy[0][2];
+        const double yx = sxy[1][0], yy = sxy[1][1], yz = sxy[1][2];
+        const double zx = sxy[2][0], zy = sxy[2][1], zz = sxy[2][2];
+        const std::array<std::array<double, 4>, 4> nm{{
+            {xx + yy + zz, yz - zy, zx - xz, xy - yx},
+            {yz - zy, xx - yy - zz, xy + yx, zx + xz},
+            {zx - xz, xy + yx, -xx + yy - zz, yz + zy},
+            {xy - yx, zx + xz, yz + zy, -xx - yy + zz},
+        }};
+        std::array<double, 4> q;
+        if (!largest_eigenvector(nm, q)) {
+          continue;
+        }
+        const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if (len <= 0.0) {
+          continue;
+        }
+        const double angle = 2.0 * std::acos(std::min(1.0, std::abs(q[0]) / len));
+        if (below && !(angle < minAngle)) {
+          if (tally.wrong++ < 20) {
+            Log.error("fitcheck: a window turn_below passed turned {:.4f} deg (count {}, e0 {:.6g})", angle * 57.29578,
+                      count, e0);
+          }
+        }
+        if (angle < minAngle) {
+          continue;
+        }
+        const M3 rot = from_quat({static_cast<float>(q[0] / len), static_cast<float>(q[1] / len),
+                                  static_cast<float>(q[2] / len), static_cast<float>(q[3] / len)});
+        double residual = 0.0;
+        for (ptrdiff_t k = lo; k <= hi; ++k) {
+          if (in(k)) {
+            const float a[3] = {static_cast<float>(before[k][0] - ca[0]), static_cast<float>(before[k][1] - ca[1]),
+                                static_cast<float>(before[k][2] - ca[2])};
+            float ra[3];
+            apply(rot, a, ra);
+            for (int c = 0; c < 3; ++c) {
+              const double d = ra[c] - (sDraws[k].centroid[c] - cb[c]);
+              residual += d * d;
+            }
+          }
+        }
+        if (residual > 0.25 * spread) {
+          continue;
+        }
+        windows[i] = Window{true, rot, {ca[0], ca[1], ca[2]}, {cb[0], cb[1], cb[2]}, angle, residual, spread, count};
+      }
+      std::lock_guard lock{tallyMutex};
+      tally.add_to(sFitCounts);
+    });
     std::vector<Turned> turns;
     for (ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(n); ++i) {
-      if (!rigidOk[i]) {
+      if (!windows[i].turned) {
         continue;
       }
       const ptrdiff_t lo = std::max<ptrdiff_t>(0, i - half);
       const ptrdiff_t hi = std::min<ptrdiff_t>(static_cast<ptrdiff_t>(n) - 1, i + half);
       const auto in = [&](ptrdiff_t k) { return rigidOk[k] && sDraws[k].view == sDraws[i].view; };
-      double ca[3] = {};
-      double cb[3] = {};
-      int count = 0;
-      for (ptrdiff_t k = lo; k <= hi; ++k) {
-        if (in(k)) {
-          for (int c = 0; c < 3; ++c) {
-            ca[c] += before[k][c];
-            cb[c] += sDraws[k].centroid[c];
-          }
-          ++count;
-        }
-      }
-      if (count < 6) {
-        continue;
-      }
-      for (int c = 0; c < 3; ++c) {
-        ca[c] /= count;
-        cb[c] /= count;
-      }
-      double sxy[3][3] = {};
-      double spread = 0.0;
-      for (ptrdiff_t k = lo; k <= hi; ++k) {
-        if (in(k)) {
-          double a[3];
-          double b[3];
-          for (int c = 0; c < 3; ++c) {
-            a[c] = before[k][c] - ca[c];
-            b[c] = sDraws[k].centroid[c] - cb[c];
-            spread += b[c] * b[c];
-          }
-          for (int x = 0; x < 3; ++x) {
-            for (int y = 0; y < 3; ++y) {
-              sxy[x][y] += a[x] * b[y];
-            }
-          }
-        }
-      }
-      // Moves under a few thousandths of the distance from the camera are rounding.
-      const double far2 = cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2];
-      if (spread / count <= 1e-5 * far2) {
-        continue;
-      }
-      const double xx = sxy[0][0], xy = sxy[0][1], xz = sxy[0][2];
-      const double yx = sxy[1][0], yy = sxy[1][1], yz = sxy[1][2];
-      const double zx = sxy[2][0], zy = sxy[2][1], zz = sxy[2][2];
-      const std::array<std::array<double, 4>, 4> nm{{
-          {xx + yy + zz, yz - zy, zx - xz, xy - yx},
-          {yz - zy, xx - yy - zz, xy + yx, zx + xz},
-          {zx - xz, xy + yx, -xx + yy - zz, yz + zy},
-          {xy - yx, zx + xz, yz + zy, -xx - yy + zz},
-      }};
-      std::array<double, 4> q;
-      if (!largest_eigenvector(nm, q)) {
-        continue;
-      }
-      const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-      if (len <= 0.0) {
-        continue;
-      }
-      const double angle = 2.0 * std::acos(std::min(1.0, std::abs(q[0]) / len));
-      if (angle < minAngle) {
-        continue;
-      }
-      const M3 rot = from_quat({static_cast<float>(q[0] / len), static_cast<float>(q[1] / len),
-                                static_cast<float>(q[2] / len), static_cast<float>(q[3] / len)});
-      double residual = 0.0;
-      for (ptrdiff_t k = lo; k <= hi; ++k) {
-        if (in(k)) {
-          const float a[3] = {static_cast<float>(before[k][0] - ca[0]), static_cast<float>(before[k][1] - ca[1]),
-                              static_cast<float>(before[k][2] - ca[2])};
-          float ra[3];
-          apply(rot, a, ra);
-          for (int c = 0; c < 3; ++c) {
-            const double d = ra[c] - (sDraws[k].centroid[c] - cb[c]);
-            residual += d * d;
-          }
-        }
-      }
-      if (residual > 0.25 * spread) {
-        continue;
-      }
+      const Window& w = windows[i];
+      const M3& rot = w.rot;
+      const double angle = w.angle;
+      const double residual = w.residual;
+      const double spread = w.spread;
+      const int count = w.count;
+      const double ca[3] = {w.ca[0], w.ca[1], w.ca[2]};
+      const double cb[3] = {w.cb[0], w.cb[1], w.cb[2]};
       // Each draw of the window that the turn explains: one that moved with the body, not one
       // of another model the window reaches into (one standing still, its last eight strips in
       // the order just before Aika's arm, session 35, tick 12422).
@@ -2698,15 +2988,30 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   u32 drawsRigid = 0;
   u32 uvCounts[5] = {};
   u32 stepAdditive = 0;
+  // Each pair's rigid fit (and the camera's screw for one that stood still), shared out
+  // (Helpers): each writes its own draw only.
+  const TurnBound rigidBound{sTunables.rigidMin * 3.14159265358979 / 180.0};
+  std::mutex tallyMutex;
+  helpers().run(n, 64, [&](size_t begin, size_t end) {
+    FitTally tally;
+    for (size_t i = begin; i < end; ++i) {
+      auto& r = sDraws[i];
+      if (pair[i] < 0) {
+        continue;
+      }
+      fit_rigid(r, sPrevDraws[pair[i]], rigidBound, tally);
+      if (r.view >= 0 && static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
+        camera_screw(r, sPrevDraws[pair[i]], *moves[r.view]);
+      }
+    }
+    std::lock_guard lock{tallyMutex};
+    tally.add_to(sFitCounts);
+  });
   for (size_t i = 0; i < n; ++i) {
     auto& r = sDraws[i];
     r.match = pair[i];
     drawsMatched += pair[i] >= 0;
     if (pair[i] >= 0) {
-      fit_rigid(r, sPrevDraws[pair[i]]);
-      if (r.view >= 0 && static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
-        camera_screw(r, sPrevDraws[pair[i]], *moves[r.view]);
-      }
       drawsRigid += r.rigid;
       r.uvMode = uv_mode(r, sPrevDraws[pair[i]]);
       ++uvCounts[r.uvMode];
@@ -2867,12 +3172,15 @@ void prepare_world() noexcept {
   // The rigid fits again, from the world positions: swap them in where fit_rigid reads.
   std::swap(sPositions, sWorldPositions);
   std::swap(sPrevPositions, sPrevWorldPositions);
+  const TurnBound rigidBound{sTunables.rigidMin * 3.14159265358979 / 180.0};
+  FitTally tally;
   for (auto& d : sDraws) {
     if (d.inWorld && d.match >= 0 && sPrevDraws[d.match].inWorld) {
       d.world = true;
-      fit_rigid(d, sPrevDraws[d.match]);
+      fit_rigid(d, sPrevDraws[d.match], rigidBound, tally);
     }
   }
+  tally.add_to(sFitCounts);
   std::swap(sPositions, sWorldPositions);
   std::swap(sPrevPositions, sPrevWorldPositions);
 }
@@ -2886,10 +3194,15 @@ void prepare_world() noexcept {
 // one place, so wherever two strips' half-way places for such a vertex differ, the rigid
 // ones among them blend straight, until every seam agrees. Strips that turned together (a
 // rigid model in several strips) agree and keep the arc.
-void settle_seams() noexcept {
-  if (sTunables.seams == 0.f) {
-    return;
-  }
+//
+// settle_spots does the work and returns how many draws it blended straight. A seam joins a
+// rigid draw's vertex to a spot within Near of it in both ticks, so only the grid's cells round
+// the rigid draws' vertices (each one's and its 26 neighbours, as the seams are looked for)
+// take part: with `narrow` only those cells are filled. Each of them holds the same spots in the
+// same order with the same members as when every cell is filled, so the seams and what they
+// straighten are the same. With 2,400 draws a tick and 2 or 3 of them rigid (the intro's Valuan
+// throne room, on an AYN Thor), filling every cell was a twentieth of the game thread's time.
+u32 settle_spots(bool narrow, u64 vertices) noexcept {
   const bool cameraBlend = sCameraBlend;
   const auto arrays = [cameraBlend](const DrawRecord& d) {
     const bool world = d.world && cameraBlend;
@@ -2953,20 +3266,62 @@ void settle_seams() noexcept {
   std::vector<Spot> spots;
   std::vector<Member> members;
   absl::flat_hash_map<std::array<s32, 3>, s32> grid; // cell -> its first spot
+  const auto settles = [](const DrawRecord& d) {
+    return d.match >= 0 && d.identity && d.posCount == 3 && d.view >= 0;
+  };
+  // narrow: the cells the seams are looked for in, and the box round them.
+  absl::flat_hash_set<std::array<s32, 3>> wanted;
+  std::array<s32, 3> lo{std::numeric_limits<s32>::max(), std::numeric_limits<s32>::max(),
+                        std::numeric_limits<s32>::max()};
+  std::array<s32, 3> hi{std::numeric_limits<s32>::min(), std::numeric_limits<s32>::min(),
+                        std::numeric_limits<s32>::min()};
   bool anyRigid = false;
-  for (u32 i = 0; i < sDraws.size(); ++i) {
-    const auto& d = sDraws[i];
-    if (d.match < 0 || !d.identity || d.posCount != 3 || d.view < 0) {
+  for (const auto& d : sDraws) {
+    if (!settles(d) || !d.rigid) {
       continue;
     }
-    anyRigid = anyRigid || d.rigid;
+    anyRigid = true;
+    if (!narrow) {
+      break;
+    }
+    const auto& curPositions = *arrays(d).second;
+    for (u32 v = 0; v < d.key.vtxCount; ++v) {
+      const auto at = cell(&curPositions[d.first + v * 3]);
+      for (s32 dx = -1; dx <= 1; ++dx) {
+        for (s32 dy = -1; dy <= 1; ++dy) {
+          for (s32 dz = -1; dz <= 1; ++dz) {
+            wanted.insert(std::array<s32, 3>{at[0] + dx, at[1] + dy, at[2] + dz});
+          }
+        }
+      }
+      for (int c = 0; c < 3; ++c) {
+        lo[c] = std::min(lo[c], at[c] - 1);
+        hi[c] = std::max(hi[c], at[c] + 1);
+      }
+    }
+  }
+  if (!anyRigid) {
+    return 0;
+  }
+  grid.reserve(narrow ? wanted.size() : vertices);
+  for (u32 i = 0; i < sDraws.size(); ++i) {
+    const auto& d = sDraws[i];
+    if (!settles(d)) {
+      continue;
+    }
     const auto [prevPositions, curPositions] = arrays(d);
     for (u32 v = 0; v < d.key.vtxCount; ++v) {
       const float* a = &(*prevPositions)[sPrevDraws[d.match].first + v * 3];
       const float* b = &(*curPositions)[d.first + v * 3];
+      const auto where = cell(b);
+      if (narrow && (where[0] < lo[0] || where[0] > hi[0] || where[1] < lo[1] || where[1] > hi[1] ||
+                     where[2] < lo[2] || where[2] > hi[2] || !wanted.contains(where))) {
+        continue;
+      }
+      ++sFitCounts.vertices;
       std::array<float, 3> turned;
       half_way(d, v, turned.data());
-      s32& first = grid.try_emplace(cell(b), -1).first->second;
+      s32& first = grid.try_emplace(where, -1).first->second;
       s32 at = first;
       for (; at >= 0; at = spots[at].nextInCell) {
         const Spot& spot = spots[at];
@@ -2996,10 +3351,7 @@ void settle_seams() noexcept {
       }
     }
   }
-  if (!anyRigid) {
-    return;
-  }
-  const auto gap = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+  const auto gap =[](const std::array<float, 3>& x, const std::array<float, 3>& y) {
     return std::max({std::abs(x[0] - y[0]), std::abs(x[1] - y[1]), std::abs(x[2] - y[2])});
   };
   // Each two spots that are a seam, once, where one can part from the other: both turned, or
@@ -3126,6 +3478,59 @@ void settle_seams() noexcept {
         changed = straighten_against(q, p) || changed;
       }
     }
+  }
+  return straightened;
+}
+
+void settle_seams() noexcept {
+  if (sTunables.seams == 0.f) {
+    return;
+  }
+  // The rigid draws' vertices against all: filling only the cells round them pays while they are
+  // few (a camera that turns makes every still draw rigid, camera_screw).
+  u64 rigidVertices = 0;
+  u64 vertices = 0;
+  for (const auto& d : sDraws) {
+    if (d.match >= 0 && d.identity && d.posCount == 3 && d.view >= 0) {
+      vertices += d.key.vtxCount;
+      rigidVertices += d.rigid ? d.key.vtxCount : 0;
+    }
+  }
+  if (rigidVertices == 0) {
+    return;
+  }
+  const bool narrow = rigidVertices * 8 <= vertices;
+  ++sFitCounts.seamTicks;
+  sFitCounts.allVertices += vertices;
+  sFitCounts.rigidVertices += rigidVertices;
+  sFitCounts.narrow += narrow; // (fitcheck=2 fills the grid both ways: vertices counts both)
+  u32 straightened = 0;
+  if (narrow && sTunables.fitCheck >= 2.f) {
+    // Both ways, from the same start: the draws must come out alike.
+    std::vector<char> rigid(sDraws.size());
+    for (size_t i = 0; i < sDraws.size(); ++i) {
+      rigid[i] = sDraws[i].rigid;
+    }
+    const u32 everyCell = settle_spots(false, vertices);
+    std::vector<char> full(sDraws.size());
+    for (size_t i = 0; i < sDraws.size(); ++i) {
+      full[i] = sDraws[i].rigid;
+      sDraws[i].rigid = rigid[i];
+    }
+    straightened = settle_spots(true, vertices);
+    u32 differ = 0;
+    for (size_t i = 0; i < sDraws.size(); ++i) {
+      differ += full[i] != static_cast<char>(sDraws[i].rigid);
+    }
+    if (differ != 0 || everyCell != straightened) {
+      if (sFitCounts.seamWrong++ < 20) {
+        Log.error("fitcheck: seams settled otherwise filling only the rigid draws' cells: {} draws differ, {} "
+                  "straightened against {}",
+                  differ, straightened, everyCell);
+      }
+    }
+  } else {
+    straightened = settle_spots(narrow, vertices);
   }
   sStats.drawsRigid -= std::min(sStats.drawsRigid, straightened);
   if (sTunables.debug != 0.f && straightened != 0) {
@@ -3428,6 +3833,14 @@ void match() noexcept {
   prepare_views();
   prepare_world();
   settle_seams();
+  if (sTunables.fitCheck != 0.f && ++sFitCounts.ticks >= 300) {
+    const auto& f = sFitCounts;
+    Log.info("fitcheck: {} ticks: {} fits solved for, {} settled by the bound, {} wrong; seams on {} ticks ({} narrow), "
+             "{} of {} vertices rigid, {} put in the grid, {} wrong",
+             f.ticks, f.solved, f.skipped, f.wrong, f.seamTicks, f.narrow, f.rigidVertices, f.allVertices, f.vertices,
+             f.seamWrong);
+    sFitCounts = {};
+  }
   sStats.views = static_cast<u32>(sViews.size());
   sStats.tasks = static_cast<u32>(sTaskDraws.size());
   sStats.drawsInTask = sTickDrawsInTask;
@@ -3831,10 +4244,22 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
         .vtxCount = vtxCount,
         .vtxSize = vtxSize,
     };
+    // The hashes (the coordinates' bytes, the positions, the colours) are only compared for
+    // equality, so they are XXH3 over the bytes gathered at once: FNV a byte at a time, and the
+    // positions pushed a float at a time, were a seventh of the decoder thread's time with 2 MB
+    // of stream a tick (the intro's Valuan throne room, on an AYN Thor), and the game's thread
+    // waits for the decoder when the tick closes.
     u64 h = 0xCBF29CE484222325ull;
     if (uvOffset < vtxSize) {
-      for (u32 v = 0; v < vtxCount; ++v) {
-        h = fnv(h, data + v * vtxSize + uvOffset, vtxSize - uvOffset);
+      const u32 uvBytes = vtxSize - uvOffset;
+      if (uvOffset == 0) {
+        h = XXH3_64bits(data, static_cast<size_t>(vtxCount) * vtxSize);
+      } else {
+        sHashScratch.resize(static_cast<size_t>(vtxCount) * uvBytes);
+        for (u32 v = 0; v < vtxCount; ++v) {
+          std::memcpy(&sHashScratch[static_cast<size_t>(v) * uvBytes], data + v * vtxSize + uvOffset, uvBytes);
+        }
+        h = XXH3_64bits(sHashScratch.data(), sHashScratch.size());
       }
     }
     probe.key.uvHash = h;
@@ -3842,16 +4267,18 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     float lo[3] = {INFINITY, INFINITY, INFINITY};
     float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
     const u8 size = probe.posType == GX_F32 ? 4 : probe.posType >= GX_U16 ? 2 : 1;
+    sPositions.resize(sPositions.size() + static_cast<size_t>(vtxCount) * 3);
+    float* out = &sPositions[probe.first];
     for (u32 v = 0; v < vtxCount; ++v) {
       const u8* p = data + v * vtxSize + probe.posOffset;
       for (u32 c = 0; c < 3; ++c) {
         const float value = c < probe.posCount ? read_comp(p + c * size, probe.posType, probe.posFrac) : 0.f;
-        sPositions.push_back(value);
+        *out++ = value;
         lo[c] = std::min(lo[c], value);
         hi[c] = std::max(hi[c], value);
       }
     }
-    probe.posHash = fnv(0xCBF29CE484222325ull, &sPositions[probe.first], sizeof(float) * 3 * vtxCount);
+    probe.posHash = XXH3_64bits(&sPositions[probe.first], sizeof(float) * 3 * vtxCount);
     float r2 = 0.f;
     for (u32 c = 0; c < 3; ++c) {
       probe.centroid[c] = 0.5f * (lo[c] + hi[c]);
@@ -3861,17 +4288,21 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     probe.stages = static_cast<u8>(g_gxState.numTevStages);
     probe.additive = g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacDst == GX_BL_ONE;
     probe.raw = static_cast<u32>(sRaw.size());
-    {
-      u64 h = 0xCBF29CE484222325ull;
+    if (probe.clrCount != 0) {
+      sHashScratch.resize(static_cast<size_t>(vtxCount) * probe.clrCount * sizeof(int) * 4);
+      u8* at = sHashScratch.data();
       for (u32 v = 0; v < vtxCount; ++v) {
         for (u8 k = 0; k < probe.clrCount; ++k) {
           int c[4];
           int most[4];
           read_color(data + v * vtxSize + probe.clrOffset[k], probe.clrType[k], c, most);
-          h = fnv(h, c, sizeof(c));
+          std::memcpy(at, c, sizeof(c));
+          at += sizeof(c);
         }
       }
-      probe.clrHash = h;
+      probe.clrHash = XXH3_64bits(sHashScratch.data(), sHashScratch.size());
+    } else {
+      probe.clrHash = 0xCBF29CE484222325ull;
     }
     probe.view = draw_view();
     {
@@ -4620,6 +5051,10 @@ bool aurora_replay_set_tunable(const char* name, float value) {
     sTunables.seams = value;
   } else if (n == "runfromstill") {
     sTunables.runFromStill = value;
+  } else if (n == "fitcheck") {
+    sTunables.fitCheck = value;
+  } else if (n == "fitthreads") {
+    sTunables.fitThreads = value;
   } else {
     return false;
   }
