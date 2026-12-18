@@ -148,6 +148,13 @@ void do_clear_static_texture_cache() noexcept {
 }
 
 void apply_pending_invalidations() noexcept {
+  // Nearly always nothing: two loads, not two exchanges (each a call on an Odin 2 Portal; with
+  // the draw path asking at every draw, 2% of the game thread on the Valuan ship's deck). A count
+  // added after the load is taken at the next call, as one added after the exchange would be.
+  if (s_pendingCacheClears.load(std::memory_order_relaxed) == 0 &&
+      s_pendingInvalidations.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
   const uint64_t pendingCacheClears = s_pendingCacheClears.exchange(0, std::memory_order_acq_rel);
   const uint64_t pendingInvalidations = s_pendingInvalidations.exchange(0, std::memory_order_acq_rel);
   if (pendingCacheClears != 0) {

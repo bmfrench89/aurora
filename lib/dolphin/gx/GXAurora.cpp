@@ -56,6 +56,8 @@ void GXSetBackdropHint(u8 backdrop) {
   GX_WRITE_U8(backdrop ? 1 : 0);
 }
 
+void GXBreakPass(void) { GX_WRITE_AURORA(GX_AURORA_BREAK_PASS); }
+
 void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
   GX_WRITE_F32(left);

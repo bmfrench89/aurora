@@ -234,20 +234,24 @@ static bool off_screen(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertic
   }
   float lo[3] = {INFINITY, INFINITY, INFINITY};
   float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-  for (u32 v = 0; v < vtxCount; ++v) {
-    const u8* at = vertices + v * vtxSize + offset;
+  // A component that is not finite (all exponent bits set) leaves the draw in, as it was found
+  // at the end rather than at once: no branch per component in the loop.
+  u32 notFinite = 0;
+  const u8* at = vertices + offset;
+  for (u32 v = 0; v < vtxCount; ++v, at += vtxSize) {
     for (int c = 0; c < 3; ++c) {
       u32 bits;
       std::memcpy(&bits, at + c * 4, 4);
       bits = __builtin_bswap32(bits); // the stream is big-endian
+      notFinite |= static_cast<u32>((bits & 0x7F800000u) == 0x7F800000u);
       float f;
       std::memcpy(&f, &bits, 4);
-      if (!std::isfinite(f)) {
-        return false;
-      }
       lo[c] = std::min(lo[c], f);
       hi[c] = std::max(hi[c], f);
     }
+  }
+  if (notFinite != 0) {
+    return false;
   }
   const auto& m = sDrawCache.uniformPos[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)];
   const auto& proj = sDrawCache.uniformProj;
@@ -1518,6 +1522,8 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_REPLAY_TASK) {
     trace_hash::stream_pointer(reader.offset());
     replay::on_task(reader.read<u64>());
+  } else if (subCmd == GX_AURORA_BREAK_PASS) {
+    gfx::break_efb_pass();
   } else if (subCmd == GX_AURORA_SET_BACKDROP_HINT) {
     const bool backdrop = reader.read<u8>() != 0;
     if (g_gxState.backdropHint != backdrop) {

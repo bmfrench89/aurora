@@ -118,6 +118,15 @@ extern "C" {
  */
 #define GX_AURORA_SET_BACKDROP_HINT 0x0052
 
+/**
+ * End the current EFB render pass and go on drawing in a new one that loads it (skies-eternal
+ * fork change). Changes nothing drawn; no copy. Ignored while offscreen. A workaround for the
+ * Adreno 830's Vulkan driver (Odin 3): in a pass resumed after an EFB copy, draws that blend over
+ * that copy come out wrong in some frames (cyan screens in Skies of Arcadia's shadow filter).
+ * Ending the pass between the filter's quads, then drawing one quad that changes nothing, avoids it.
+ */
+#define GX_AURORA_BREAK_PASS 0x0053
+
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
 
@@ -181,6 +190,12 @@ void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht);
  * replayed frames carry it. Off until called.
  */
 void GXSetBackdropHint(u8 backdrop);
+
+/**
+ * Ends the current EFB render pass without a copy (GX_AURORA_BREAK_PASS); later draws load
+ * what it drew. Goes through the FIFO, so it lands in order with the draws round it.
+ */
+void GXBreakPass(void);
 
 // A primitive's vertex data, already in the FIFO's big-endian byte order, in one copy:
 // the same bytes as GXParam1u32 per word and GXParam1u8 per trailing byte.

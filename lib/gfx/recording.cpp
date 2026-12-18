@@ -1157,6 +1157,15 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
   return true;
 }
 
+void break_efb_pass() {
+  if (!check_recording("break_efb_pass") || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen) {
+    return;
+  }
+  enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+  const auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
+  resume_efb_pass_loading(prevPass);
+}
+
 void begin_offscreen(uint32_t width, uint32_t height) {
   ZoneScoped;
   AURORA_ASSERT(width != 0 && height != 0, "begin_offscreen requires nonzero dimensions ({}x{})", width, height);

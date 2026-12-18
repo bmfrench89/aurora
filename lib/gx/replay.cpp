@@ -360,6 +360,52 @@ absl::flat_hash_map<const void*, ArrayCopy> sPrevArrays;
 std::vector<u8> sArrayBytes;
 std::vector<u8> sPrevArrayBytes;
 std::vector<u8> sArrayScratch;
+// What sArrays and sPrevArrays hold for an address, as array_bytes last found it: each draw
+// with an indexed texture coordinate array looks both up, and on the Valuan ship's deck that
+// was 2% of the game thread, nearly always for an address the draw before it had. Entries are
+// good until the tables are cleared or swapped (sArrayGeneration); array_bytes is the only
+// place that adds to sArrays, and it updates the entry as it adds.
+struct ArrayMemo {
+  const void* data = nullptr;
+  u32 generation = 0;
+  u8 known = 0; // 1: cur looked up, 2: prev looked up
+  bool hasCur = false;
+  bool hasPrev = false;
+  ArrayCopy cur{};
+  ArrayCopy prev{};
+};
+std::array<ArrayMemo, 64> sArrayMemo{};
+u32 sArrayGeneration = 1;
+
+ArrayMemo& array_memo(const void* data) noexcept {
+  auto& m = sArrayMemo[(reinterpret_cast<uintptr_t>(data) >> 4) & (sArrayMemo.size() - 1)];
+  if (m.data != data || m.generation != sArrayGeneration) {
+    m = ArrayMemo{.data = data, .generation = sArrayGeneration};
+  }
+  return m;
+}
+
+void memo_cur(ArrayMemo& m) noexcept {
+  if ((m.known & 1) == 0) {
+    const auto it = sArrays.find(m.data);
+    m.hasCur = it != sArrays.end();
+    if (m.hasCur) {
+      m.cur = it->second;
+    }
+    m.known |= 1;
+  }
+}
+
+void memo_prev(ArrayMemo& m) noexcept {
+  if ((m.known & 2) == 0) {
+    const auto it = sPrevArrays.find(m.data);
+    m.hasPrev = it != sPrevArrays.end();
+    if (m.hasPrev) {
+      m.prev = it->second;
+    }
+    m.known |= 2;
+  }
+}
 std::vector<u8> sCrossScratch; // a cross-faded draw's vertices with the previous tick's cell
 bool sCrossPending = false;
 std::vector<PreviousTexture> sDrawTextures;     // the additive draws' textures, this tick
@@ -4601,8 +4647,12 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
     return array.data;
   }
   if (sRecording) {
-    if (!sArrays.contains(array.data)) {
-      sArrays.emplace(array.data, ArrayCopy{static_cast<u32>(sArrayBytes.size()), array.size});
+    auto& m = array_memo(array.data);
+    memo_cur(m);
+    if (!m.hasCur) {
+      m.hasCur = true;
+      m.cur = ArrayCopy{static_cast<u32>(sArrayBytes.size()), array.size};
+      sArrays.emplace(array.data, m.cur);
       const auto* bytes = static_cast<const u8*>(array.data);
       sArrayBytes.insert(sArrayBytes.end(), bytes, bytes + array.size);
     }
@@ -4611,14 +4661,14 @@ const void* array_bytes(GXAttr attr, GXVtxFmt fmt, AttrArray& array, u32& size) 
   if (!sReplaying || sCut || sTunables.blend == 0.f || sTunables.uvs == 0.f || sMotion == 1.f) {
     return array.data;
   }
-  const auto cur = sArrays.find(array.data);
-  const auto prev = sPrevArrays.find(array.data);
-  if (cur == sArrays.end() || prev == sPrevArrays.end() || cur->second.size != array.size ||
-      prev->second.size != array.size) {
+  auto& m = array_memo(array.data);
+  memo_cur(m);
+  memo_prev(m);
+  if (!m.hasCur || !m.hasPrev || m.cur.size != array.size || m.prev.size != array.size) {
     return array.data;
   }
-  const u8* b = &sArrayBytes[cur->second.offset];
-  const u8* a = &sPrevArrayBytes[prev->second.offset];
+  const u8* b = &sArrayBytes[m.cur.offset];
+  const u8* a = &sPrevArrayBytes[m.prev.offset];
   if (std::memcmp(a, b, array.size) == 0) {
     return array.data;
   }
@@ -4876,6 +4926,17 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     if (world) {
       transform_point(sRelViews[cur.view], value, viewed);
       value = viewed;
+    }
+    if (posType == GX_F32) {
+      // write_comp's F32 case, in place: most positions are floats, and the call per component
+      // was 1% of the game thread on the Valuan ship's deck.
+      for (u32 c = 0; c < posCount; ++c) {
+        u32 bits;
+        std::memcpy(&bits, &value[c], 4);
+        bits = __builtin_bswap32(bits);
+        std::memcpy(p + c * 4, &bits, 4);
+      }
+      return;
     }
     for (u32 c = 0; c < posCount; ++c) {
       write_comp(p + c * size, posType, posFrac, value[c]);
@@ -5442,6 +5503,7 @@ void aurora_replay_enable(bool enabled) {
     sPrevDrawTextures = {};
     sArrays = {};
     sPrevArrays = {};
+    ++sArrayGeneration;
     sArrayBytes = {};
     sPrevArrayBytes = {};
     sTurns = {};
@@ -5499,6 +5561,7 @@ void aurora_replay_begin_tick() {
   sDrawTextures.clear();
   sPrevArrays = std::move(sArrays);
   sArrays.clear();
+  ++sArrayGeneration;
   sPrevArrayBytes = std::move(sArrayBytes);
   sArrayBytes.clear();
   sPrevViews = std::move(sViews);
