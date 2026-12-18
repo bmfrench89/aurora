@@ -83,5 +83,9 @@ void on_task(u64 task) noexcept;
 // blended ones (replay). after_uniform puts the state's matrices back.
 void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept;
 void after_uniform() noexcept;
+// The same, for a look at the matrices a build would see (for off_screen) without building:
+// the replay's counts are left as they were.
+void before_uniform_probe(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept;
+void after_uniform_probe() noexcept;
 
 } // namespace aurora::gx::replay

@@ -492,6 +492,11 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
+void fill_uniform_bytes(ByteBuffer& out, const ShaderInfo& info) noexcept {
+  out.clear();
+  fill_uniform(out, info);
+}
+
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
   static ByteBuffer buf;

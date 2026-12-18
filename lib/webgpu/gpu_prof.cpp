@@ -408,6 +408,7 @@ void initialize() {
   if (const char* every = std::getenv("AURORA_GPU_TIMES")) {
     g_logEvery = uint32_t(std::strtoul(every, nullptr, 10));
   }
+  gx::fifo::g_mergeCounting = g_logEvery != 0;
 #ifndef TRACY_ENABLE
   if (g_logEvery == 0) {
     return;

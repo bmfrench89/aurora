@@ -165,6 +165,17 @@ void aurora_replay_move_task(uint64_t task, const float* world);
 // own view leaves every draw exactly as it is. Lights move with the camera; the projection
 // does not change.
 void aurora_replay_set_camera(const float* view);
+// For the replays from now on: draws under the kept tick's last view with a perspective
+// projection have it scaled about the screen's centre by `zoom` (above 1 narrows the field of
+// view), and their far plane and perspective fog moved `reach` further out, the near plane
+// kept (1 and 0: as the tick has them). For a camera moved `reach` away from the game's eye:
+// every draw then still reaches as far past the game's eye, and fogs it as the game did.
+void aurora_replay_set_lens(float zoom, float reach);
+// For the replays from now on: leave out every draw under an orthographic projection made in
+// no task (aurora_replay_task 0): in skies-eternal the message window and the port's own 2D;
+// a task's 2D (the HUD, a full-screen tint, a shadow's finishing pass) is left to
+// aurora_replay_hide_task. False draws them again.
+void aurora_replay_hide_2d(bool hidden);
 // Draws the task made in the last closed tick.
 uint32_t aurora_replay_task_draws(uint64_t task);
 void aurora_replay_end_tick();

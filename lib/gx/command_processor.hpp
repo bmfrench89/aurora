@@ -30,5 +30,7 @@ extern std::array<std::atomic<uint64_t>, 8> g_mergeCounts;
 // Of the draws with only the immediates dirty: the current matrix changed, an array was
 // invalidated, an array's upload moved, nothing changed.
 extern std::array<std::atomic<uint64_t>, 4> g_mergeImmCounts;
+// Whether the two above are kept: only for AURORA_GPU_TIMES's line (webgpu/gpu_prof.cpp).
+extern bool g_mergeCounting;
 
 } // namespace aurora::gx::fifo

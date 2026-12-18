@@ -18,13 +18,20 @@
 #include <absl/container/flat_hash_set.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace aurora::gx::replay {
@@ -298,7 +305,17 @@ bool sFailed = false;
 bool sReady = false; // a closed tick waits to be replayed
 bool sSkip = false;  // the kept tick drew outside the stream (aurora_replay_skip_tick)
 bool sCut = false;
-bool sSwapped = false;
+// What the replay has changed of the state a uniform is built from (and kept, for
+// after_uniform to put back), by part.
+enum : u32 {
+  SwapMatrices = 1u << 0, // pnMtx: pos and nrm
+  SwapProj = 1u << 1,
+  SwapColors = 1u << 2, // colorRegs, kcolors, the channels' mat and amb
+  SwapFog = 1u << 3,    // the fog's colour, a, b and c
+  SwapTex = 1u << 4,    // texMtxs, ptTexMtxs
+  SwapLights = 1u << 5,
+};
+u32 sSwapped = 0;
 // Where a replay shows the tick (aurora_replay_draw_at): motion (matrices, positions, texture
 // coordinates and texture matrices) from the previous tick (0) to this one (1) and on ahead
 // of it (above 1, up to 2: extrapolated); looks (colours, fog, vertex colours, a crossfade's
@@ -354,9 +371,15 @@ float sCrossWeight = 1.f;
 // the hash from the same state and finds its record without relying on build order.
 absl::flat_hash_map<u64, u32> sCurrentByHash;
 // Game memory the tick's first decode read, as [begin, end) ranges: noted while
-// recording (deduplicated), sorted and merged when the tick closes.
+// recording, sorted and merged when the tick closes.
 std::vector<std::pair<uintptr_t, uintptr_t>> sReads;
-absl::flat_hash_set<std::pair<uintptr_t, uintptr_t>> sReadSet;
+// The ranges noted lately, by a hash of the range: a draw notes its arrays each time, the same
+// few again and again, and a repeat found here is not listed twice. One it misses is: merging
+// makes one of the two. (A hash set of every range was 2.7% of the recording thread on an
+// Odin 2 Portal in the opening's busiest stretch.)
+constexpr size_t ReadSeenSize = 512;
+std::array<std::pair<uintptr_t, uintptr_t>, ReadSeenSize> sReadSeen{};
+void forget_reads_seen() noexcept { sReadSeen.fill({0, 0}); }
 std::unique_ptr<GXState> sStart;
 std::unique_ptr<GXState> sEnd;
 Matrices sSaved;
@@ -383,6 +406,9 @@ absl::flat_hash_set<u64> sHidden;         // tasks whose draws this tick's repla
 absl::flat_hash_map<u64, Affine> sMoves;  // tasks whose draws this tick's replays move (world space)
 bool sCameraSet = false;                  // aurora_replay_set_camera
 Affine sCamera;
+float sZoom = 1.f;      // aurora_replay_set_lens: the projection's scale for draws under the last view
+float sReach = 0.f;     // aurora_replay_set_lens: how far the far plane and perspective fog move out
+bool sHide2d = false;   // aurora_replay_hide_2d: orthographic draws in no task are left out
 // Per view of the tick, for the picture being made: the camera it is drawn under, the view's
 // inverse, and the change from the one to the other (camera x inverse).
 struct Placement {
@@ -391,9 +417,11 @@ struct Placement {
   Affine delta;
   bool invertible = false;
   bool moved = false; // the camera is not the view: draws under it are placed
+  bool last = false;  // the view is the tick's last (aurora_replay_set_camera and _set_lens act on it)
 };
 std::vector<Placement> sPlacements;
-bool sPlacing = false;     // the picture places some draws (a camera, a move, a hidden task)
+bool sPlacing = false;     // the picture places some draws (a camera, a move, a hidden task, a lens)
+bool sLens = false;        // the picture changes the projection of draws under the last view
 bool sCameraBlend = false; // the picture blends the camera on its own (camera=1)
 // camera=1: each position draw's positions in world space, in step with sPositions (copies
 // for draws under no view), and the previous tick's; each record's matrices in world space.
@@ -421,9 +449,45 @@ u64 sWrittenTask = 0;                    // the last task command written in the
 u32 sTickDrawsInTask = 0;    // draws of the tick being kept made inside a task
 u32 sTickDrawsUnderView = 0; // ... and under a view
 
+// Hashes `size` bytes into `h`, eight bytes a step, each word mixed in full (a multiply and a
+// shift, so a change in any bit reaches every bit of the result), then the bytes left over
+// one at a time (FNV-1a). The hashes only key maps within a run; none is kept. state_hash
+// hashes about 2 KB of GX state for every draw, as the tick is recorded and again in each
+// replay; byte-at-a-time FNV-1a made it 35% of the FIFO thread's time on Alfonso's bridge at
+// --fps 60 on an Odin 2 Portal, and a tick waited about 7 ms for that thread. Eight bytes a
+// step took 3 ms off a tick there, with the same draws matched and blended. From 32 bytes
+// on, four words a step go into four lanes mixed apart and folded at the end: each lane's
+// multiply waits only for its own, so the four run side by side.
 u64 fnv(u64 h, const void* data, size_t size) noexcept {
   const auto* bytes = static_cast<const u8*>(data);
-  for (size_t i = 0; i < size; ++i) {
+  size_t i = 0;
+  if (size >= 32) {
+    u64 lane[4] = {h, h ^ 0x9E3779B97F4A7C15ull, h ^ 0xC2B2AE3D27D4EB4Full, h ^ 0x165667B19E3779F9ull};
+    for (; i + 32 <= size; i += 32) {
+      for (int k = 0; k < 4; ++k) {
+        u64 word;
+        std::memcpy(&word, bytes + i + 8 * k, sizeof(word));
+        word *= 0x9E3779B97F4A7C15ull;
+        word ^= word >> 29;
+        lane[k] = (lane[k] ^ word) * 0xBF58476D1CE4E5B9ull;
+        lane[k] ^= lane[k] >> 32;
+      }
+    }
+    h = lane[0];
+    for (int k = 1; k < 4; ++k) {
+      h = (h ^ lane[k]) * 0xBF58476D1CE4E5B9ull;
+      h ^= h >> 32;
+    }
+  }
+  for (; i + 8 <= size; i += 8) {
+    u64 word;
+    std::memcpy(&word, bytes + i, sizeof(word));
+    word *= 0x9E3779B97F4A7C15ull;
+    word ^= word >> 29;
+    h = (h ^ word) * 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+  }
+  for (; i < size; ++i) {
     h ^= bytes[i];
     h *= 0x100000001B3ull;
   }
@@ -444,28 +508,125 @@ Key current_key(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   };
 }
 
+// Whether `size` bytes at a and b are the same, eight at a time and inline: what memcmp(...) == 0
+// says. state_hash and texture_matrices_hash compare 2 KB of state a uniform build this way:
+// as some twenty memcmp calls (each through the PLT on Android) they were a third of the
+// recording thread's memcmp time on an Odin 2 Portal in the opening's busiest stretch (4% of
+// the thread's).
+template <size_t size>
+bool same_bytes(const void* a, const void* b) noexcept {
+  const auto* x = static_cast<const u8*>(a);
+  const auto* y = static_cast<const u8*>(b);
+  u64 diff = 0;
+  size_t i = 0;
+  for (; i + 8 <= size; i += 8) {
+    u64 p;
+    u64 q;
+    std::memcpy(&p, x + i, 8);
+    std::memcpy(&q, y + i, 8);
+    diff |= p ^ q;
+  }
+  for (; i < size; ++i) {
+    diff |= static_cast<u64>(x[i] ^ y[i]);
+  }
+  return diff == 0;
+}
+
+// The texture matrices' hash (1.4 KB of the 2 KB state_hash reads), kept with a copy of them
+// while they stay as they were, which they do over most draws: comparing them is several
+// times cheaper than hashing them. One for each thread that records.
+u64 texture_matrices_hash() noexcept {
+  const auto& state = g_gxState;
+  struct Kept {
+    decltype(GXState::texMtxs) tex;
+    decltype(GXState::ptTexMtxs) pt;
+    u64 hash = 0;
+    bool valid = false;
+  };
+  thread_local Kept kept;
+  if (!kept.valid || !same_bytes<sizeof(kept.tex)>(&kept.tex, &state.texMtxs) ||
+      !same_bytes<sizeof(kept.pt)>(&kept.pt, &state.ptTexMtxs)) {
+    kept.tex = state.texMtxs;
+    kept.pt = state.ptTexMtxs;
+    kept.hash = fnv(fnv(0xCBF29CE484222325ull, state.texMtxs.data(), sizeof(state.texMtxs)), state.ptTexMtxs.data(),
+                    sizeof(state.ptTexMtxs));
+    kept.valid = true;
+  }
+  return kept.hash;
+}
+
+// The state a record is told apart by, as state_hash last hashed it on this thread.
+struct HashedState {
+  bool valid = false;
+  u64 hash = 0;
+  std::array<decltype(PnMtx::pos), MaxPnMtx> pos;
+  decltype(GXState::proj) proj;
+  decltype(GXState::projType) projType;
+  decltype(GXState::colorRegs) colorRegs;
+  decltype(GXState::kcolors) kcolors;
+  std::array<decltype(ColorChannelState::matColor), MaxColorChannels> mat;
+  std::array<decltype(ColorChannelState::ambColor), MaxColorChannels> amb;
+  decltype(FogState::color) fogColor;
+  float fog[3]; // a, b, c
+};
+
+// The record's key: the draw's key and the state its uniform is built from. Many builds in a
+// row share one state (in the opening some 1,000 builds a picture of about 55 records), and
+// hashing it (nearly 900 bytes) was 6% of an in-between picture's time on the Mac: the state
+// last hashed on this thread is kept with its hash, compared bit for bit, and hashed again
+// only when it differs. The hash is only ever compared with another of this process.
 u64 state_hash(const Key& key) noexcept {
   const auto& state = g_gxState;
-  u64 h = 0xCBF29CE484222325ull;
-  h = fnv(h, &key.posArray, sizeof(key.posArray));
+  thread_local HashedState kept;
+  bool same = kept.valid && same_bytes<sizeof(kept.proj)>(&kept.proj, &state.proj) &&
+              same_bytes<sizeof(kept.projType)>(&kept.projType, &state.projType) &&
+              same_bytes<sizeof(kept.colorRegs)>(kept.colorRegs.data(), state.colorRegs.data()) &&
+              same_bytes<sizeof(kept.kcolors)>(kept.kcolors.data(), state.kcolors.data()) &&
+              same_bytes<sizeof(kept.fogColor)>(&kept.fogColor, &state.fog.color) &&
+              same_bytes<sizeof(kept.fog)>(kept.fog, &state.fog.a);
+  for (u32 i = 0; i < MaxPnMtx && same; ++i) {
+    same = same_bytes<sizeof(kept.pos[i])>(&kept.pos[i], &state.pnMtx[i].pos);
+  }
+  for (u32 i = 0; i < MaxColorChannels && same; ++i) {
+    same = same_bytes<sizeof(kept.mat[i])>(&kept.mat[i], &state.colorChannelState[i].matColor) &&
+           same_bytes<sizeof(kept.amb[i])>(&kept.amb[i], &state.colorChannelState[i].ambColor);
+  }
+  if (!same) {
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      kept.pos[i] = state.pnMtx[i].pos;
+    }
+    kept.proj = state.proj;
+    kept.projType = state.projType;
+    kept.colorRegs = state.colorRegs;
+    kept.kcolors = state.kcolors;
+    for (u32 i = 0; i < MaxColorChannels; ++i) {
+      kept.mat[i] = state.colorChannelState[i].matColor;
+      kept.amb[i] = state.colorChannelState[i].ambColor;
+    }
+    kept.fogColor = state.fog.color;
+    std::memcpy(kept.fog, &state.fog.a, sizeof(kept.fog));
+    u64 h = 0xCBF29CE484222325ull;
+    for (const auto& mtx : kept.pos) {
+      h = fnv(h, &mtx, sizeof(mtx));
+    }
+    h = fnv(h, &kept.proj, sizeof(kept.proj));
+    h = fnv(h, &kept.projType, sizeof(kept.projType));
+    // The colours too: two builds with the same matrices and other colours are two records.
+    h = fnv(h, kept.colorRegs.data(), sizeof(kept.colorRegs));
+    h = fnv(h, kept.kcolors.data(), sizeof(kept.kcolors));
+    for (u32 i = 0; i < MaxColorChannels; ++i) {
+      h = fnv(h, &kept.mat[i], sizeof(kept.mat[i]));
+      h = fnv(h, &kept.amb[i], sizeof(kept.amb[i]));
+    }
+    h = fnv(h, &kept.fogColor, sizeof(kept.fogColor));
+    h = fnv(h, kept.fog, sizeof(kept.fog));
+    kept.hash = h;
+    kept.valid = true;
+  }
+  u64 h = fnv(kept.hash, &key.posArray, sizeof(key.posArray));
   h = fnv(h, &key.posDesc, sizeof(u32) * 5);
-  for (const auto& mtx : state.pnMtx) {
-    h = fnv(h, &mtx.pos, sizeof(mtx.pos));
-  }
-  h = fnv(h, &state.proj, sizeof(state.proj));
-  h = fnv(h, &state.projType, sizeof(state.projType));
-  // The colours too: two builds with the same matrices and other colours are two records.
-  h = fnv(h, state.colorRegs.data(), sizeof(state.colorRegs));
-  h = fnv(h, state.kcolors.data(), sizeof(state.kcolors));
-  for (const auto& chan : state.colorChannelState) {
-    h = fnv(h, &chan.matColor, sizeof(chan.matColor));
-    h = fnv(h, &chan.ambColor, sizeof(chan.ambColor));
-  }
-  h = fnv(h, &state.fog.color, sizeof(state.fog.color));
-  h = fnv(h, &state.fog.a, sizeof(float) * 3);
-  h = fnv(h, state.texMtxs.data(), sizeof(state.texMtxs));
-  h = fnv(h, state.ptTexMtxs.data(), sizeof(state.ptTexMtxs));
-  return h;
+  const u64 tex = texture_matrices_hash();
+  return fnv(h, &tex, sizeof(tex));
 }
 
 void save_matrices(Matrices& out) noexcept {
@@ -954,15 +1115,47 @@ Affine blend_camera(const Affine& va, const Affine& vb, float t) noexcept {
 // The view a draw being decoded now is under: the decode's view, when it draws in perspective.
 s32 draw_view() noexcept { return sView >= 0 && g_gxState.projType == GX_PERSPECTIVE ? sView : -1; }
 
-// Before the replay changes the state a uniform is built from: keeps what it changes, once a
-// build, for after_uniform to put back.
-void swap_begin() noexcept {
-  if (!sSwapped) {
-    save_matrices(sSaved);
-    save_look(sSavedLook);
-    sSavedLights = g_gxState.lights;
-    sSwapped = true;
+// Before the replay changes parts of the state a uniform is built from: keeps each part, once
+// a build, for after_uniform to put back. Keeping all of it (3 KB: the texture matrices are
+// half) for every build of every picture was the most of what the replay's hooks cost a
+// picture in the opening's busiest stretch, where most builds change only the matrices.
+void swap_begin(u32 parts) noexcept {
+  const u32 fresh = parts & ~sSwapped;
+  if (fresh == 0) {
+    return;
   }
+  const auto& state = g_gxState;
+  if (fresh & SwapMatrices) {
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      sSaved.pos[i] = state.pnMtx[i].pos;
+      sSaved.nrm[i] = state.pnMtx[i].nrm;
+    }
+  }
+  if (fresh & SwapProj) {
+    sSaved.proj = state.proj;
+  }
+  if (fresh & SwapColors) {
+    sSavedLook.colorRegs = state.colorRegs;
+    sSavedLook.kcolors = state.kcolors;
+    for (u32 i = 0; i < MaxColorChannels; ++i) {
+      sSavedLook.mat[i] = state.colorChannelState[i].matColor;
+      sSavedLook.amb[i] = state.colorChannelState[i].ambColor;
+    }
+  }
+  if (fresh & SwapFog) {
+    sSavedLook.fogColor = state.fog.color;
+    sSavedLook.fogA = state.fog.a;
+    sSavedLook.fogB = state.fog.b;
+    sSavedLook.fogC = state.fog.c;
+  }
+  if (fresh & SwapTex) {
+    sSavedLook.texMtxs = state.texMtxs;
+    sSavedLook.ptTexMtxs = state.ptTexMtxs;
+  }
+  if (fresh & SwapLights) {
+    sSavedLights = state.lights;
+  }
+  sSwapped |= fresh;
 }
 
 float distance2(const Record& a, const Record& b) noexcept {
@@ -1260,6 +1453,68 @@ bool largest_eigenvector(std::array<std::array<double, 4>, 4> a, std::array<doub
   return true;
 }
 
+// Whether the best rotation of centred points a onto centred b surely turns less than
+// `angle`, without finding it. With D = sum |a - b|^2: the best rotation R leaves no more than
+// the identity does, so sum |Ra - a|^2 <= (sqrt D + sqrt D)^2 = 4D; and a turn by theta about
+// axis u moves each point by 2 sin(theta/2) |a across u|, where sum |a across u|^2 is at least
+// the trace of a's scatter S less its largest eigenvalue. So sin^2(theta/2) <= D / (tr S -
+// lambda_max). Taken at 0.81 of the threshold's sin^2 (nine tenths of its sine), it stays clear
+// of rounding; an elongated set of points (tr S - lambda_max near 0) bounds nothing, and is solved.
+// The largest eigenvalue of a symmetric 3x3 (s: S00, S11, S22, S01, S02, S12), by the closed form.
+double largest_eigenvalue3(const double s[6]) noexcept {
+  const double tr = s[0] + s[1] + s[2];
+  const double q = tr / 3.0;
+  const double p1 = s[3] * s[3] + s[4] * s[4] + s[5] * s[5];
+  const double p2 = (s[0] - q) * (s[0] - q) + (s[1] - q) * (s[1] - q) + (s[2] - q) * (s[2] - q) + 2.0 * p1;
+  double lmax = q;
+  if (p2 > 0.0) {
+    const double pp = std::sqrt(p2 / 6.0);
+    const double b00 = (s[0] - q) / pp, b11 = (s[1] - q) / pp, b22 = (s[2] - q) / pp;
+    const double b01 = s[3] / pp, b02 = s[4] / pp, b12 = s[5] / pp;
+    const double det = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02) + b02 * (b01 * b12 - b11 * b02);
+    const double r = std::clamp(det / 2.0, -1.0, 1.0);
+    lmax = q + 2.0 * pp * std::cos(std::acos(r) / 3.0);
+  }
+  return lmax;
+}
+
+bool surely_under(double d, const double s[6], double angle) noexcept {
+  const double tr = s[0] + s[1] + s[2];
+  const double across = tr - largest_eigenvalue3(s);
+  if (!(across > 1e-9 * tr)) {
+    return false;
+  }
+  const double sinHalf = std::sin(angle / 2.0);
+  return d < 0.81 * sinHalf * sinHalf * across;
+}
+
+// The same from Horn's matrix, without the points: N = [[t, n^T], [n, N']] with t the trace
+// of the cross covariance M, n its antisymmetric part and N' = M + M^T - t I. The first
+// eigenvector (q0, v) has (lambda I - N') v = q0 n with lambda >= t (t is N's first diagonal
+// entry). Where A = t I - N' is positive definite, lambda I - N' is too, with the same
+// eigenvectors and eigenvalues no smaller, so tan(theta/2) = |v| / q0 = |(lambda I - N')^-1 n|
+// <= |A^-1 n|. A body that bends (a skinned strip) moves its points far, which loosens
+// surely_under, but bending is symmetric and leaves n alone. Taken at nine tenths of the
+// threshold's tangent; an A near singular (a body near a line) bounds nothing. (At half, as
+// first, 70% of the solves in the opening's busiest stretch still came out under the threshold:
+// swaying foliage and cloth turning 1.5 to 3 degrees a tick.)
+bool surely_small_turn(const double m[3][3], double angle) noexcept {
+  const double t = m[0][0] + m[1][1] + m[2][2];
+  const double n[3] = {m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]};
+  // A = 2t I - (M + M^T)
+  const double a00 = 2.0 * t - 2.0 * m[0][0], a11 = 2.0 * t - 2.0 * m[1][1], a22 = 2.0 * t - 2.0 * m[2][2];
+  const double a01 = -(m[0][1] + m[1][0]), a02 = -(m[0][2] + m[2][0]), a12 = -(m[1][2] + m[2][1]);
+  const double c00 = a11 * a22 - a12 * a12, c01 = a02 * a12 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+  const double c11 = a00 * a22 - a02 * a02, c12 = a01 * a02 - a00 * a12, c22 = a00 * a11 - a01 * a01;
+  const double det = a00 * c00 + a01 * c01 + a02 * c02;
+  if (!(a00 > 0.0 && c22 > 0.0 && det > 1e-9 * a00 * a11 * a22)) {
+    return false; // not positive definite, or too near singular to trust
+  }
+  const double w[3] = {(c00 * n[0] + c01 * n[1] + c02 * n[2]) / det, (c01 * n[0] + c11 * n[1] + c12 * n[2]) / det,
+                       (c02 * n[0] + c12 * n[1] + c22 * n[2]) / det};
+  return std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) < 0.9 * std::tan(angle / 2.0);
+}
+
 // Whether a paired draw turned as a rigid body from its match, and if so about what: the
 // best rotation of its positions about their centre (Horn's quaternion method), accepted
 // when what it leaves unexplained is small against the draw's spread and the turn is big
@@ -1273,6 +1528,13 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
   }
   const float* pa = &sPrevPositions[prev.first];
   const float* pb = &sPositions[cur.first];
+  // Positions the same as its match's, bit for bit, fit the identity exactly (the cross
+  // covariance is then symmetric, so the quaternion matrix's first row and column are zero and
+  // Jacobi never turns them): angle 0, which rigidMin turns down. Most draws of a still scene
+  // under a still camera are such, and the eigenvector was the costliest step of the match.
+  if (sTunables.rigidMin > 0.f && std::memcmp(pa, pb, static_cast<size_t>(n) * 3 * sizeof(float)) == 0) {
+    return;
+  }
   double ca[3] = {};
   double cb[3] = {};
   for (u32 v = 0; v < n; ++v) {
@@ -1287,6 +1549,8 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
   }
   double sxy[3][3] = {};
   double spread = 0.0;
+  double moved = 0.0;
+  double scatter[6] = {};
   for (u32 v = 0; v < n; ++v) {
     double a[3];
     double b[3];
@@ -1294,7 +1558,10 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
       a[c] = pa[v * 3 + c] - ca[c];
       b[c] = pb[v * 3 + c] - cb[c];
       spread += a[c] * a[c];
+      moved += (a[c] - b[c]) * (a[c] - b[c]);
     }
+    scatter[0] += a[0] * a[0], scatter[1] += a[1] * a[1], scatter[2] += a[2] * a[2];
+    scatter[3] += a[0] * a[1], scatter[4] += a[0] * a[2], scatter[5] += a[1] * a[2];
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
         sxy[i][j] += a[i] * b[j];
@@ -1302,6 +1569,13 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
     }
   }
   if (spread < 1e-12) {
+    return;
+  }
+  // A turn surely under rigidMin is turned down without the eigenvector (most of a swaying
+  // ship's draws: a tenth of a degree a tick).
+  const double rigidMin = sTunables.rigidMin * 3.14159265358979 / 180.0;
+  const bool under = sTunables.rigidMin > 0.f && (surely_small_turn(sxy, rigidMin) || surely_under(moved, scatter, rigidMin));
+  if (under) {
     return;
   }
   const double xx = sxy[0][0], xy = sxy[0][1], xz = sxy[0][2];
@@ -1386,27 +1660,25 @@ void fit_rigid(DrawRecord& cur, const DrawRecord& prev) noexcept {
 // the arc: the ship's deck, so blended, covered the moth's shadow drawn on it in the picture
 // between ticks. Whether it stood still is judged as the pairing judges it
 // (stillWorldTol); a move with no turn leaves the draw to blend straight, which is then exact.
-void camera_screw(DrawRecord& cur, const DrawRecord& prev, const Affine& move) noexcept {
-  if (sTunables.rigid <= 0.f || sTunables.cameraScrew == 0.f || !cur.identity || cur.posCount != 3 || !prev.identity ||
-      prev.posCount != 3) {
-    return;
-  }
-  const float length = std::sqrt(cur.centroid[0] * cur.centroid[0] + cur.centroid[1] * cur.centroid[1] +
-                                 cur.centroid[2] * cur.centroid[2]);
-  const float tol = sTunables.stillWorldTol * (cur.radius + 0.1f * length) + 1e-3f;
-  for (u32 v = 0; v < cur.key.vtxCount; ++v) {
-    float moved[3];
-    transform_point(move, &sPrevPositions[prev.first + v * 3], moved);
-    for (int c = 0; c < 3; ++c) {
-      if (std::abs(moved[c] - sPositions[cur.first + v * 3 + c]) > tol) {
-        return;
-      }
-    }
-  }
+// The camera's move as a screw, worked out once a tick for each view (the same for every draw
+// under it): Unknown until then; None where the move has no rotation to take (camera_screw
+// leaves the draw's own fit); NoTurn where the turn is too small to have an axis (the draw
+// blends straight); else the screw.
+struct CameraScrew {
+  enum : u8 { Unknown, None, NoTurn, Turn } state = Unknown;
+  std::array<float, 3> pivot{};
+  std::array<float, 3> axis{};
+  float angle = 0.f;
+  float slide = 0.f;
+};
+
+CameraScrew screw_of(const Affine& move) noexcept {
+  CameraScrew screw;
   const auto f = flat(move);
   M3 r;
   if (!polar_rotation(M3{f[0], f[1], f[2], f[4], f[5], f[6], f[8], f[9], f[10]}, r) || det3(r) <= 0.f) {
-    return;
+    screw.state = CameraScrew::None;
+    return screw;
   }
   auto q = to_quat(r);
   if (q[0] < 0.f) {
@@ -1418,8 +1690,8 @@ void camera_screw(DrawRecord& cur, const DrawRecord& prev, const Affine& move) n
   const double half = std::acos(std::min(1.0, static_cast<double>(q[0] / len)));
   const double sinHalf = std::sin(half);
   if (sinHalf < 1e-6) {
-    cur.rigid = false;
-    return;
+    screw.state = CameraScrew::NoTurn;
+    return screw;
   }
   float axis[3];
   for (int c = 0; c < 3; ++c) {
@@ -1435,11 +1707,54 @@ void camera_screw(DrawRecord& cur, const DrawRecord& prev, const Affine& move) n
                           axis[0] * across[1] - axis[1] * across[0]};
   const float cotHalf = static_cast<float>(std::cos(half) / sinHalf);
   for (int c = 0; c < 3; ++c) {
-    cur.pivot[c] = 0.5f * (across[c] + cotHalf * cross[c]);
-    cur.axis[c] = axis[c];
+    screw.pivot[c] = 0.5f * (across[c] + cotHalf * cross[c]);
+    screw.axis[c] = axis[c];
   }
-  cur.angle = static_cast<float>(2.0 * half);
-  cur.slide = slide;
+  screw.angle = static_cast<float>(2.0 * half);
+  screw.slide = slide;
+  screw.state = CameraScrew::Turn;
+  return screw;
+}
+
+// still: the world-still pairing paired these two by this same check (match_draws), so it
+// passes without being made again. screw: the view's, worked out here the first time a draw
+// under it needs it.
+void camera_screw(DrawRecord& cur, const DrawRecord& prev, const Affine& move, CameraScrew& screw,
+                  bool still) noexcept {
+  if (sTunables.rigid <= 0.f || sTunables.cameraScrew == 0.f || !cur.identity || cur.posCount != 3 || !prev.identity ||
+      prev.posCount != 3) {
+    return;
+  }
+  if (!still) {
+    const float length = std::sqrt(cur.centroid[0] * cur.centroid[0] + cur.centroid[1] * cur.centroid[1] +
+                                   cur.centroid[2] * cur.centroid[2]);
+    const float tol = sTunables.stillWorldTol * (cur.radius + 0.1f * length) + 1e-3f;
+    for (u32 v = 0; v < cur.key.vtxCount; ++v) {
+      float moved[3];
+      transform_point(move, &sPrevPositions[prev.first + v * 3], moved);
+      for (int c = 0; c < 3; ++c) {
+        if (std::abs(moved[c] - sPositions[cur.first + v * 3 + c]) > tol) {
+          return;
+        }
+      }
+    }
+  }
+  if (screw.state == CameraScrew::Unknown) {
+    screw = screw_of(move);
+  }
+  if (screw.state == CameraScrew::None) {
+    return;
+  }
+  if (screw.state == CameraScrew::NoTurn) {
+    cur.rigid = false;
+    return;
+  }
+  for (int c = 0; c < 3; ++c) {
+    cur.pivot[c] = screw.pivot[c];
+    cur.axis[c] = screw.axis[c];
+  }
+  cur.angle = screw.angle;
+  cur.slide = screw.slide;
   cur.rigid = true;
 }
 
@@ -1528,6 +1843,48 @@ struct ShapeKey {
 };
 
 // A draw that did not move: its key and its positions' hash.
+// Indices grouped by a key, each group in index order: one map to the group and one array
+// for all of them, in place of a map of vectors, which cost an allocation for every key
+// every tick (the match's hash map work and the allocator were a tenth of its time).
+template <typename K>
+struct IndexGroups {
+  absl::flat_hash_map<K, u32> slot;
+  std::vector<u32> start; // group g's indices are items[start[g], start[g + 1])
+  std::vector<u32> items;
+
+  template <typename F>
+  void build(u32 count, F&& key_of) {
+    slot.reserve(count);
+    std::vector<u32> group(count);
+    std::vector<u32> size;
+    for (u32 j = 0; j < count; ++j) {
+      const auto [it, added] = slot.try_emplace(key_of(j), static_cast<u32>(size.size()));
+      if (added) {
+        size.push_back(0);
+      }
+      group[j] = it->second;
+      ++size[it->second];
+    }
+    start.assign(size.size() + 1, 0);
+    for (size_t g = 0; g < size.size(); ++g) {
+      start[g + 1] = start[g] + size[g];
+    }
+    items.resize(count);
+    std::vector<u32> fill(start.begin(), start.end() - 1);
+    for (u32 j = 0; j < count; ++j) {
+      items[fill[group[j]]++] = j;
+    }
+  }
+  // The key's indices, in order; empty when no index has it.
+  std::span<const u32> find(const K& key) const noexcept {
+    const auto it = slot.find(key);
+    if (it == slot.end()) {
+      return {};
+    }
+    return {items.data() + start[it->second], start[it->second + 1] - start[it->second]};
+  }
+};
+
 struct Still {
   DrawKey key;
   u64 posHash;
@@ -1603,6 +1960,108 @@ struct Offers {
 // backward from them while the keys agree; then again allowing other texture coordinates
 // (meshes whose coordinates scroll); what is left pairs with the nearest unpaired draw of the
 // same shape, preferring the same coordinates, nearest pairs first.
+// A few threads that take a pass's independent pieces of work along with the thread that runs
+// the pass (the game's, at a tick's close), in chunks claimed in turn. On the deck of Alfonso's
+// ship (tick 7000) pairing took a third of the game thread on an Odin 2 Portal (11 ms a tick),
+// the snap windows' fits and the pairs' fits a third of that. AURORA_REPLAY_THREADS sets how
+// many (0: none, every pass on the one thread; by default the cores less one, at most 3).
+class Workers {
+public:
+  ~Workers() {
+    {
+      std::lock_guard lock(mMutex);
+      mStop = true;
+    }
+    mWake.notify_all();
+    for (auto& t : mThreads) {
+      t.join();
+    }
+  }
+  // How many threads take part in a run besides the caller.
+  size_t threads() {
+    start();
+    return mThreads.size();
+  }
+  // fn(begin, end) over [0, count) in chunks of grain, each chunk once.
+  void run(size_t count, size_t grain, const std::function<void(size_t, size_t)>& fn) {
+    start();
+    if (mThreads.empty() || count <= grain) {
+      for (size_t b = 0; b < count; b += grain) {
+        fn(b, std::min(count, b + grain));
+      }
+      return;
+    }
+    {
+      std::lock_guard lock(mMutex);
+      mJob = &fn;
+      mCount = count;
+      mGrain = grain;
+      mNext.store(0, std::memory_order_relaxed);
+      mActive = mThreads.size();
+      ++mGeneration;
+    }
+    mWake.notify_all();
+    work();
+    std::unique_lock lock(mMutex);
+    mDone.wait(lock, [this] { return mActive == 0; });
+    mJob = nullptr;
+  }
+
+private:
+  void start() {
+    if (mStarted) {
+      return;
+    }
+    mStarted = true;
+    size_t threads = std::min<size_t>(3, std::max<unsigned>(std::thread::hardware_concurrency(), 1) - 1);
+    if (const char* e = std::getenv("AURORA_REPLAY_THREADS")) {
+      threads = std::min<size_t>(static_cast<size_t>(std::strtoul(e, nullptr, 10)), 16);
+    }
+    for (size_t i = 0; i < threads; ++i) {
+      mThreads.emplace_back([this] { loop(); });
+    }
+  }
+  void work() {
+    for (;;) {
+      const size_t b = mNext.fetch_add(mGrain, std::memory_order_relaxed);
+      if (b >= mCount) {
+        return;
+      }
+      (*mJob)(b, std::min(mCount, b + mGrain));
+    }
+  }
+  void loop() {
+    u64 seen = 0;
+    std::unique_lock lock(mMutex);
+    for (;;) {
+      mWake.wait(lock, [&] { return mStop || mGeneration != seen; });
+      if (mStop) {
+        return;
+      }
+      seen = mGeneration;
+      lock.unlock();
+      work();
+      lock.lock();
+      if (--mActive == 0) {
+        mDone.notify_one();
+      }
+    }
+  }
+  bool mStarted = false;
+  std::vector<std::thread> mThreads;
+  std::mutex mMutex;
+  std::condition_variable mWake;
+  std::condition_variable mDone;
+  const std::function<void(size_t, size_t)>* mJob = nullptr;
+  size_t mCount = 0;
+  size_t mGrain = 1;
+  std::atomic<size_t> mNext{0};
+  size_t mActive = 0;
+  u64 mGeneration = 0;
+  bool mStop = false;
+};
+Workers sWorkers;
+
 void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Affine>>& moves) noexcept {
   const size_t n = sDraws.size();
   const size_t m = sPrevDraws.size();
@@ -1677,20 +2136,18 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   // drawn with the same coordinates), so a letter typed in the middle would otherwise shift
   // every later letter's pair by one.
   {
-    absl::flat_hash_map<Still, std::vector<u32>> still;
+    IndexGroups<Still> still;
     stillPaired = 0;
-    for (u32 j = 0; j < m; ++j) {
-      still[Still{sPrevDraws[j].key, sPrevDraws[j].posHash}].push_back(j);
-    }
+    still.build(static_cast<u32>(m), [](u32 j) { return Still{sPrevDraws[j].key, sPrevDraws[j].posHash}; });
     for (size_t i = 0; i < n; ++i) {
-      const auto it = still.find(Still{sDraws[i].key, sDraws[i].posHash});
-      if (it == still.end()) {
+      const auto group = still.find(Still{sDraws[i].key, sDraws[i].posHash});
+      if (group.empty()) {
         continue;
       }
       // Of those, one with the same textures and vertex colours first: layers drawn at one
       // place (a fountain's jet, session 30, ticks 5131 and 5132) differ only in those.
       s32 first = -1;
-      for (const u32 j : it->second) {
+      for (const u32 j : group) {
         if (used[j]) {
           continue;
         }
@@ -1716,6 +2173,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   // tick 4762) lined up one or two slabs off where the camera's turn culled some ahead of
   // them, each slab drawn half way to its neighbour in the picture between ticks.
   u32 worldStill = 0;
+  std::vector<s32> stillPair(n, -1); // what the world-still pairing took, for camera_screw
   if (sTunables.stillWorld != 0.f && !moves.empty()) {
     const auto usable = [&moves](const DrawRecord& d) {
       return d.identity && d.posCount == 3 && d.view >= 0 && static_cast<size_t>(d.view) < moves.size() &&
@@ -1726,6 +2184,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       float x;
       u32 j;
       std::array<float, 3> at;
+      s32 view;
     };
     absl::flat_hash_map<DrawKey, std::vector<Moved>> byKey;
     for (u32 j = 0; j < m; ++j) {
@@ -1733,59 +2192,165 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       if (used[j] || !usable(p)) {
         continue;
       }
-      Moved mv{0.f, j, {}};
+      Moved mv{0.f, j, {}, p.view};
       transform_point(*moves[p.view], p.centroid, mv.at.data());
       mv.x = mv.at[0];
       byKey[p.key].push_back(mv);
     }
+    // The same, in that order, as arrays of each field, with a batch's worth of entries after
+    // the last that no window takes (x past any, view -2). A window of x can hold dozens of a
+    // repeated piece (about 60 a lookup on the bridge of Alfonso's ship), most at another y or
+    // z: tested eight at a time without a branch, they are told apart side by side.
+    constexpr size_t batch = 8;
+    struct Places {
+      std::vector<float> x, y, z;
+      std::vector<s32> view;
+      std::vector<u32> j;
+    };
+    absl::flat_hash_map<DrawKey, Places> places;
+    places.reserve(byKey.size());
     for (auto& [key, list] : byKey) {
       std::sort(list.begin(), list.end(), [](const Moved& a, const Moved& b) { return a.x < b.x; });
+      auto& to = places[key];
+      const size_t count = list.size() + batch;
+      to.x.resize(count, INFINITY);
+      to.y.resize(count, 0.f);
+      to.z.resize(count, 0.f);
+      to.view.resize(count, -2);
+      to.j.resize(count, 0);
+      for (size_t k = 0; k < list.size(); ++k) {
+        to.x[k] = list[k].x;
+        to.y[k] = list[k].at[1];
+        to.z[k] = list[k].at[2];
+        to.view[k] = list[k].view;
+        to.j[k] = list[k].j;
+      }
     }
     ptrdiff_t lastOffset = 0; // this draw's index less its match's, for the last pair taken
+    // Each candidate within tol, then the best: the same textures and colours first, then
+    // the least error; among near ties (copies of one draw at one place: a fountain's jet
+    // sheets drawn twice, session 30, tick 5132, whose crossed pairs thinned the jet in the
+    // picture between ticks) the one in the draw order the last pair here kept.
+    struct Candidate {
+      bool other;
+      float err;
+      u32 j;
+    };
+    const auto tol_of = [](const DrawRecord& r) {
+      const float length =
+          std::sqrt(r.centroid[0] * r.centroid[0] + r.centroid[1] * r.centroid[1] + r.centroid[2] * r.centroid[2]);
+      // Rounding: the view matrices and the CPU transform are floats. Alike pieces stand
+      // apart by about their own size, far beyond this.
+      return sTunables.stillWorldTol * (r.radius + 0.1f * length) + 1e-3f;
+    };
+    // In x order: the window ends at the first x past it; a candidate at another y, z or view,
+    // (or taken, when skipTaken) is passed over before its record is read; the first cap that
+    // fit are found.
+    const auto scan = [&](size_t i, const Places& at, bool skipTaken, Candidate* found, size_t cap) {
+      const auto& r = sDraws[i];
+      const float tol = tol_of(r);
+      const size_t real = at.x.size() - batch;
+      size_t k = static_cast<size_t>(
+          std::lower_bound(at.x.begin(), at.x.begin() + static_cast<ptrdiff_t>(real), r.centroid[0] - tol) - at.x.begin());
+      size_t count = 0;
+      const float xhi = r.centroid[0] + tol;
+      const float cy = r.centroid[1];
+      const float cz = r.centroid[2];
+      const s32 rv = r.view;
+      bool open = true;
+      while (open && count < cap) {
+        u32 inside = 0;
+        u32 near = 0;
+        for (size_t b = 0; b < batch; ++b) {
+          inside |= static_cast<u32>(at.x[k + b] <= xhi) << b;
+          near |= static_cast<u32>(!(std::abs(at.y[k + b] - cy) > tol) & !(std::abs(at.z[k + b] - cz) > tol) &
+                                   (at.view[k + b] == rv))
+                  << b;
+        }
+        // Past the first x outside the window, nothing is taken.
+        const u32 end = ~inside & ((1u << batch) - 1);
+        if (end != 0) {
+          open = false;
+          near &= (1u << std::countr_zero(end)) - 1;
+        }
+        for (; near != 0 && count < cap; near &= near - 1) {
+          const u32 j = at.j[k + static_cast<size_t>(std::countr_zero(near))];
+          if (skipTaken && used[j]) {
+            continue;
+          }
+          const auto& p = sPrevDraws[j];
+          float err = 0.f;
+          for (u32 v = 0; v < r.key.vtxCount && err <= tol; ++v) {
+            float moved[3];
+            transform_point(*moves[r.view], &sPrevPositions[p.first + v * 3], moved);
+            for (int c = 0; c < 3; ++c) {
+              err = std::max(err, std::abs(moved[c] - sPositions[r.first + v * 3 + c]));
+            }
+          }
+          if (err <= tol) {
+            found[count++] = Candidate{!same_look(p, r), err, j};
+          }
+        }
+        k += batch;
+      }
+      return count;
+    };
+    // Each draw's candidates, taken or not, found on the workers in chunks of draws: the
+    // places taken change only as the loop below takes them, so each draw there takes the
+    // first eight of its list not taken, which are the eight the scan would have found. A draw
+    // with more than Listed candidates is scanned again there.
+    constexpr size_t Listed = 24;
+    constexpr size_t ListGrain = 256;
+    struct Listing {
+      std::vector<Candidate> candidates;
+      std::vector<u32> start; // by draw in the chunk
+      std::vector<u8> count;  // ... Listed + 1: more
+    };
+    std::vector<Listing> listings((n + ListGrain - 1) / ListGrain);
+    sWorkers.run(n, ListGrain, [&](size_t begin, size_t end) {
+      auto& listing = listings[begin / ListGrain];
+      listing.start.assign(end - begin, 0);
+      listing.count.assign(end - begin, 0);
+      std::array<Candidate, Listed + 1> found;
+      for (size_t i = begin; i < end; ++i) {
+        const auto& r = sDraws[i];
+        if (pair[i] >= 0 || !usable(r)) {
+          continue;
+        }
+        const auto it = places.find(r.key);
+        if (it == places.end()) {
+          continue;
+        }
+        const size_t count = scan(i, it->second, false, found.data(), found.size());
+        listing.start[i - begin] = static_cast<u32>(listing.candidates.size());
+        listing.count[i - begin] = static_cast<u8>(count);
+        if (count <= Listed) {
+          listing.candidates.insert(listing.candidates.end(), found.begin(), found.begin() + static_cast<ptrdiff_t>(count));
+        }
+      }
+    });
     for (size_t i = 0; i < n; ++i) {
       const auto& r = sDraws[i];
       if (pair[i] >= 0 || !usable(r)) {
         continue;
       }
-      const auto it = byKey.find(r.key);
-      if (it == byKey.end()) {
+      const auto it = places.find(r.key);
+      if (it == places.end()) {
         continue;
       }
-      const float length =
-          std::sqrt(r.centroid[0] * r.centroid[0] + r.centroid[1] * r.centroid[1] + r.centroid[2] * r.centroid[2]);
-      // Rounding: the view matrices and the CPU transform are floats. Alike pieces stand
-      // apart by about their own size, far beyond this.
-      const float tol = sTunables.stillWorldTol * (r.radius + 0.1f * length) + 1e-3f;
-      const auto& list = it->second;
-      auto at = std::lower_bound(list.begin(), list.end(), r.centroid[0] - tol,
-                                 [](const Moved& a, float x) { return a.x < x; });
-      // Each candidate within tol, then the best: the same textures and colours first, then
-      // the least error; among near ties (copies of one draw at one place: a fountain's jet
-      // sheets drawn twice, session 30, tick 5132, whose crossed pairs thinned the jet in the
-      // picture between ticks) the one in the draw order the last pair here kept.
-      struct Candidate {
-        bool other;
-        float err;
-        u32 j;
-      };
+      const float tol = tol_of(r);
       std::array<Candidate, 8> found;
       size_t count = 0;
-      for (; at != list.end() && at->x <= r.centroid[0] + tol && count < found.size(); ++at) {
-        const auto& p = sPrevDraws[at->j];
-        if (used[at->j] || p.view != r.view || std::abs(at->at[1] - r.centroid[1]) > tol ||
-            std::abs(at->at[2] - r.centroid[2]) > tol) {
-          continue;
-        }
-        float err = 0.f;
-        for (u32 v = 0; v < r.key.vtxCount && err <= tol; ++v) {
-          float moved[3];
-          transform_point(*moves[r.view], &sPrevPositions[p.first + v * 3], moved);
-          for (int c = 0; c < 3; ++c) {
-            err = std::max(err, std::abs(moved[c] - sPositions[r.first + v * 3 + c]));
+      const auto& listing = listings[i / ListGrain];
+      const size_t listed = listing.count[i % ListGrain];
+      if (listed > Listed) {
+        count = scan(i, it->second, true, found.data(), found.size());
+      } else {
+        const Candidate* list = listing.candidates.data() + listing.start[i % ListGrain];
+        for (size_t c = 0; c < listed && count < found.size(); ++c) {
+          if (!used[list[c].j]) {
+            found[count++] = list[c];
           }
-        }
-        if (err <= tol) {
-          found[count++] = Candidate{!same_look(p, r), err, at->j};
         }
       }
       s32 best = -1;
@@ -1812,6 +2377,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }
       if (best >= 0) {
         take(i, static_cast<size_t>(best));
+        stillPair[i] = best;
         lastOffset = static_cast<ptrdiff_t>(i) - best;
         ++worldStill;
       }
@@ -2225,9 +2791,21 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }
     };
     std::vector<Turned> turns;
-    for (ptrdiff_t i = 0; i < static_cast<ptrdiff_t>(n); ++i) {
+    // Each window's fit reads only the centres and which draws may turn; the windows that
+    // turned are found in chunks on the workers, then taken in draw order as one loop took them.
+    struct Found {
+      Turned t;
+      std::vector<ptrdiff_t> members;
+      int count;
+      double angle;
+      double residual;
+      double spread;
+    };
+    constexpr size_t WindowGrain = 256;
+    std::vector<std::vector<Found>> foundByChunk((n + WindowGrain - 1) / WindowGrain);
+    const auto window = [&](ptrdiff_t i, std::vector<Found>& out) {
       if (!rigidOk[i]) {
-        continue;
+        return;
       }
       const ptrdiff_t lo = std::max<ptrdiff_t>(0, i - half);
       const ptrdiff_t hi = std::min<ptrdiff_t>(static_cast<ptrdiff_t>(n) - 1, i + half);
@@ -2235,24 +2813,34 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       double ca[3] = {};
       double cb[3] = {};
       int count = 0;
+      bool still = true;
       for (ptrdiff_t k = lo; k <= hi; ++k) {
         if (in(k)) {
           for (int c = 0; c < 3; ++c) {
             ca[c] += before[k][c];
             cb[c] += sDraws[k].centroid[c];
           }
+          still = still && std::memcmp(before[k].data(), sDraws[k].centroid, sizeof(before[k])) == 0;
           ++count;
         }
       }
       if (count < 6) {
-        continue;
+        return;
+      }
+      // A window whose centres are all where they were, bit for bit, fits the identity exactly
+      // (as in fit_rigid): no turn, so no eigenvector.
+      if (still && minAngle > 0.0) {
+        return;
       }
       for (int c = 0; c < 3; ++c) {
         ca[c] /= count;
         cb[c] /= count;
       }
-      double sxy[3][3] = {};
+      // The spread, the move and the scatter first: they turn down most windows (below) before
+      // the cross covariance is summed. Each sum takes its terms in the same order either way.
       double spread = 0.0;
+      double moved = 0.0;
+      double scatter[6] = {};
       for (ptrdiff_t k = lo; k <= hi; ++k) {
         if (in(k)) {
           double a[3];
@@ -2261,6 +2849,31 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
             a[c] = before[k][c] - ca[c];
             b[c] = sDraws[k].centroid[c] - cb[c];
             spread += b[c] * b[c];
+            moved += (a[c] - b[c]) * (a[c] - b[c]);
+          }
+          scatter[0] += a[0] * a[0], scatter[1] += a[1] * a[1], scatter[2] += a[2] * a[2];
+          scatter[3] += a[0] * a[1], scatter[4] += a[0] * a[2], scatter[5] += a[1] * a[2];
+        }
+      }
+      // Moves under a few thousandths of the distance from the camera are rounding.
+      const double far2 = cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2];
+      if (spread / count <= 1e-5 * far2) {
+        return;
+      }
+      // A turn surely under snapTurn (nearly every window: snapTurn is 100 degrees) is turned
+      // down without the eigenvector: by the move against the scatter (nine windows in ten in
+      // the opening's busiest stretch), else by the cross covariance.
+      if (minAngle > 0.0 && surely_under(moved, scatter, minAngle)) {
+        return;
+      }
+      double sxy[3][3] = {};
+      for (ptrdiff_t k = lo; k <= hi; ++k) {
+        if (in(k)) {
+          double a[3];
+          double b[3];
+          for (int c = 0; c < 3; ++c) {
+            a[c] = before[k][c] - ca[c];
+            b[c] = sDraws[k].centroid[c] - cb[c];
           }
           for (int x = 0; x < 3; ++x) {
             for (int y = 0; y < 3; ++y) {
@@ -2269,10 +2882,8 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
           }
         }
       }
-      // Moves under a few thousandths of the distance from the camera are rounding.
-      const double far2 = cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2];
-      if (spread / count <= 1e-5 * far2) {
-        continue;
+      if (minAngle > 0.0 && surely_small_turn(sxy, minAngle)) {
+        return;
       }
       const double xx = sxy[0][0], xy = sxy[0][1], xz = sxy[0][2];
       const double yx = sxy[1][0], yy = sxy[1][1], yz = sxy[1][2];
@@ -2285,15 +2896,15 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }};
       std::array<double, 4> q;
       if (!largest_eigenvector(nm, q)) {
-        continue;
+        return;
       }
       const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
       if (len <= 0.0) {
-        continue;
+        return;
       }
       const double angle = 2.0 * std::acos(std::min(1.0, std::abs(q[0]) / len));
       if (angle < minAngle) {
-        continue;
+        return;
       }
       const M3 rot = from_quat({static_cast<float>(q[0] / len), static_cast<float>(q[1] / len),
                                 static_cast<float>(q[2] / len), static_cast<float>(q[3] / len)});
@@ -2311,7 +2922,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
         }
       }
       if (residual > 0.25 * spread) {
-        continue;
+        return;
       }
       // Each draw of the window that the turn explains: one that moved with the body, not one
       // of another model the window reaches into (one standing still, its last eight strips in
@@ -2324,7 +2935,7 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
         }
       }
       if (members.size() < 4) {
-        continue;
+        return;
       }
       for (const ptrdiff_t k : members) {
         for (int c = 0; c < 3; ++c) {
@@ -2333,16 +2944,31 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
       }
       for (const ptrdiff_t k : members) {
         t.reach = std::max(t.reach, t.from_centre(sDraws[k].centroid));
-        if (sTunables.debug >= 3.f && !snap[k]) {
-          Log.info("  snap draw {} (window at {}, {} draws): turned {:.0f}deg, left {:.2f} of spread {:.2f}", k, i,
-                   count, angle * 180.0 / 3.14159265358979, std::sqrt(residual / count), std::sqrt(spread / count));
-        }
-        snap[k] = 1;
-        t.members.push_back(static_cast<size_t>(k));
       }
       t.view = sDraws[i].view;
       t.at = i;
-      turns.push_back(std::move(t));
+      out.push_back(Found{std::move(t), std::move(members), count, angle, residual, spread});
+    };
+    sWorkers.run(n, WindowGrain, [&](size_t begin, size_t end) {
+      auto& out = foundByChunk[begin / WindowGrain];
+      for (size_t i = begin; i < end; ++i) {
+        window(static_cast<ptrdiff_t>(i), out);
+      }
+    });
+    for (auto& chunk : foundByChunk) {
+      for (auto& f : chunk) {
+        const ptrdiff_t i = f.t.at;
+        for (const ptrdiff_t k : f.members) {
+          if (sTunables.debug >= 3.f && !snap[k]) {
+            Log.info("  snap draw {} (window at {}, {} draws): turned {:.0f}deg, left {:.2f} of spread {:.2f}", k, i,
+                     f.count, f.angle * 180.0 / 3.14159265358979, std::sqrt(f.residual / f.count),
+                     std::sqrt(f.spread / f.count));
+          }
+          snap[k] = 1;
+          f.t.members.push_back(static_cast<size_t>(k));
+        }
+        turns.push_back(std::move(f.t));
+      }
     }
     // A model need not be one run in the draw order: a character's strips come in runs by
     // material, a hundred draws and more apart (Aika, session 35, tick 12422: 1124 to 1155,
@@ -2698,23 +3324,50 @@ void match_draws(u32& matched, u32& rejected, const std::vector<std::optional<Af
   u32 drawsRigid = 0;
   u32 uvCounts[5] = {};
   u32 stepAdditive = 0;
-  for (size_t i = 0; i < n; ++i) {
-    auto& r = sDraws[i];
-    r.match = pair[i];
-    drawsMatched += pair[i] >= 0;
-    if (pair[i] >= 0) {
-      fit_rigid(r, sPrevDraws[pair[i]]);
-      if (r.view >= 0 && static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
-        camera_screw(r, sPrevDraws[pair[i]], *moves[r.view]);
-      }
-      drawsRigid += r.rigid;
-      r.uvMode = uv_mode(r, sPrevDraws[pair[i]]);
-      ++uvCounts[r.uvMode];
-      stepAdditive += (r.uvMode == UvStepped || r.uvMode == UvSwapped) && r.additive;
-    } else {
-      r.rigid = false;
-      r.uvMode = UvSame;
+  // Each pair's fits write only its own record, so they are found in chunks on the workers;
+  // each view's camera screw first (camera_screw would work it out at its first use).
+  std::vector<CameraScrew> screws(moves.size());
+  for (size_t v = 0; v < moves.size(); ++v) {
+    if (moves[v]) {
+      screws[v] = screw_of(*moves[v]);
     }
+  }
+  struct FitCounts {
+    u32 matched = 0;
+    u32 rigid = 0;
+    u32 uv[5] = {};
+    u32 stepAdditive = 0;
+  };
+  constexpr size_t FitGrain = 256;
+  std::vector<FitCounts> fitCounts((n + FitGrain - 1) / FitGrain);
+  sWorkers.run(n, FitGrain, [&](size_t begin, size_t end) {
+    auto& counts = fitCounts[begin / FitGrain];
+    for (size_t i = begin; i < end; ++i) {
+      auto& r = sDraws[i];
+      r.match = pair[i];
+      counts.matched += pair[i] >= 0;
+      if (pair[i] >= 0) {
+        fit_rigid(r, sPrevDraws[pair[i]]);
+        if (r.view >= 0 && static_cast<size_t>(r.view) < moves.size() && moves[r.view]) {
+          camera_screw(r, sPrevDraws[pair[i]], *moves[r.view], screws[r.view], stillPair[i] == pair[i]);
+        }
+        counts.rigid += r.rigid;
+        r.uvMode = uv_mode(r, sPrevDraws[pair[i]]);
+        ++counts.uv[r.uvMode];
+        counts.stepAdditive += (r.uvMode == UvStepped || r.uvMode == UvSwapped) && r.additive;
+      } else {
+        r.rigid = false;
+        r.uvMode = UvSame;
+      }
+    }
+  });
+  for (const auto& counts : fitCounts) {
+    drawsMatched += counts.matched;
+    drawsRigid += counts.rigid;
+    for (int k = 0; k < 5; ++k) {
+      uvCounts[k] += counts.uv[k];
+    }
+    stepAdditive += counts.stepAdditive;
   }
   sStats.drawsRigid = drawsRigid;
   sStats.drawsUvMoved = uvCounts[UvMoved];
@@ -2896,8 +3549,16 @@ void settle_seams() noexcept {
     return std::pair<const std::vector<float>*, const std::vector<float>*>{
         world ? &sPrevWorldPositions : &sPrevPositions, world ? &sWorldPositions : &sPositions};
   };
-  // Where a draw puts its vertex v half way, as the blend does.
-  const auto half_way = [&arrays](const DrawRecord& d, u32 v, float out[3]) {
+  // Where a draw puts its vertex v half way, as the blend does; a rigid draw's two turns (the
+  // whole and half of it), built once a draw.
+  struct Turns {
+    M3 full;
+    M3 part;
+  };
+  const auto turns_of = [](const DrawRecord& d) {
+    return d.rigid ? Turns{axis_angle(d.axis, d.angle), axis_angle(d.axis, d.angle * 0.5f)} : Turns{};
+  };
+  const auto half_way = [&arrays](const DrawRecord& d, const Turns& turns, u32 v, float out[3]) {
     const DrawRecord& p = sPrevDraws[d.match];
     const auto [prevPositions, curPositions] = arrays(d);
     const float* a = &(*prevPositions)[p.first + v * 3];
@@ -2908,13 +3569,11 @@ void settle_seams() noexcept {
       }
       return;
     }
-    const M3 full = axis_angle(d.axis, d.angle);
-    const M3 part = axis_angle(d.axis, d.angle * 0.5f);
     const float rel[3] = {a[0] - d.pivot[0], a[1] - d.pivot[1], a[2] - d.pivot[2]};
     float turned[3];
     float partly[3];
-    apply(full, rel, turned);
-    apply(part, rel, partly);
+    apply(turns.full, rel, turned);
+    apply(turns.part, rel, partly);
     for (int c = 0; c < 3; ++c) {
       const float fit = turned[c] + d.pivot[c] + d.slide * d.axis[c];
       out[c] = partly[c] + d.pivot[c] + 0.5f * d.slide * d.axis[c] + 0.5f * (b[c] - fit);
@@ -2943,6 +3602,7 @@ void settle_seams() noexcept {
     s32 nextInCell;
     s32 firstMember;
     s32 lastMember;
+    std::array<s32, 3> cell; // of Near
   };
   // A draw of a spot (once each, in draw order), with its first vertex there.
   struct Member {
@@ -2950,55 +3610,313 @@ void settle_seams() noexcept {
     u32 vertex;
     s32 next;
   };
-  std::vector<Spot> spots;
-  std::vector<Member> members;
-  absl::flat_hash_map<std::array<s32, 3>, s32> grid; // cell -> its first spot
-  bool anyRigid = false;
-  for (u32 i = 0; i < sDraws.size(); ++i) {
-    const auto& d = sDraws[i];
-    if (d.match < 0 || !d.identity || d.posCount != 3 || d.view < 0) {
-      continue;
-    }
-    anyRigid = anyRigid || d.rigid;
-    const auto [prevPositions, curPositions] = arrays(d);
-    for (u32 v = 0; v < d.key.vtxCount; ++v) {
-      const float* a = &(*prevPositions)[sPrevDraws[d.match].first + v * 3];
-      const float* b = &(*curPositions)[d.first + v * 3];
-      std::array<float, 3> turned;
-      half_way(d, v, turned.data());
-      s32& first = grid.try_emplace(cell(b), -1).first->second;
-      s32 at = first;
-      for (; at >= 0; at = spots[at].nextInCell) {
-        const Spot& spot = spots[at];
-        if (spot.rigid == d.rigid && std::memcmp(spot.cur.data(), b, sizeof(spot.cur)) == 0 &&
-            std::memcmp(spot.prev.data(), a, sizeof(spot.prev)) == 0 && spot.turned == turned) {
-          break;
-        }
-      }
-      if (at < 0) {
-        at = static_cast<s32>(spots.size());
-        spots.push_back({{a[0], a[1], a[2]},
-                         {b[0], b[1], b[2]},
-                         turned,
-                         {0.5f * (a[0] + b[0]), 0.5f * (a[1] + b[1]), 0.5f * (a[2] + b[2])},
-                         d.rigid,
-                         first,
-                         -1,
-                         -1});
-        first = at;
-      }
-      Spot& spot = spots[at];
-      if (spot.lastMember < 0 || members[spot.lastMember].draw != i) {
-        const auto member = static_cast<s32>(members.size());
-        members.push_back({i, v, -1});
-        (spot.lastMember < 0 ? spot.firstMember : members[spot.lastMember].next) = member;
-        spot.lastMember = member;
-      }
-    }
-  }
-  if (!anyRigid) {
+  // Only a rigid draw can part a seam: with none, there is nothing to settle, and the grid of
+  // every vertex (a hash map entry for each) is not built.
+  const auto seamed = [](const DrawRecord& d) { return d.match >= 0 && d.identity && d.posCount == 3 && d.view >= 0; };
+  if (std::none_of(sDraws.begin(), sDraws.end(), [&](const DrawRecord& d) { return seamed(d) && d.rigid; })) {
     return;
   }
+  // A seam is two spots within Near of each other now, one of them a rigid draw's: a draw
+  // with no vertex near any rigid draw's is in none. When rigid draws are at most half the
+  // draws, a draw whose box (where its vertices are now) misses every rigid draw's, widened by
+  // a cell either side and a margin for cell() rounding at large coordinates, is left out of
+  // the grid. What is left keeps its order, so the seams found and the order they are settled
+  // in are the same. (In the opening, a tick of 3,500 draws and 19,000 vertices had 155 rigid
+  // draws: past 32 of them, every vertex went in.)
+  struct Box {
+    std::array<float, 3> lo{INFINITY, INFINITY, INFINITY};
+    std::array<float, 3> hi{-INFINITY, -INFINITY, -INFINITY};
+  };
+  const auto box_of = [&arrays](const DrawRecord& d) {
+    const float* b = &(*arrays(d).second)[d.first];
+    Box box;
+    for (u32 v = 0; v < d.key.vtxCount; ++v) {
+      for (int c = 0; c < 3; ++c) {
+        box.lo[c] = std::min(box.lo[c], b[v * 3 + c]);
+        box.hi[c] = std::max(box.hi[c], b[v * 3 + c]);
+      }
+    }
+    return box;
+  };
+  const auto overlaps = [](const Box& x, const Box& y) {
+    return !(x.hi[0] < y.lo[0] || x.lo[0] > y.hi[0] || x.hi[1] < y.lo[1] || x.lo[1] > y.hi[1] ||
+             x.hi[2] < y.lo[2] || x.lo[2] > y.hi[2]);
+  };
+  constexpr size_t FewRigid = 32;
+  std::vector<Box> rigidBoxes;
+  size_t vertices = 0;
+  size_t seamedDraws = 0;
+  for (const auto& d : sDraws) {
+    if (!seamed(d)) {
+      continue;
+    }
+    vertices += d.key.vtxCount;
+    ++seamedDraws;
+    if (d.rigid) {
+      Box box = box_of(d);
+      for (int c = 0; c < 3; ++c) {
+        const float margin = 3.f * Near + 1e-6f * std::max(std::abs(box.lo[c]), std::abs(box.hi[c]));
+        box.lo[c] -= margin;
+        box.hi[c] += margin;
+      }
+      rigidBoxes.push_back(box);
+    }
+  }
+  const bool filter = rigidBoxes.size() <= FewRigid || rigidBoxes.size() * 2 <= seamedDraws;
+  // Past a few rigid boxes, a grid of them: cells about as wide as a typical box, each box in
+  // the cells it touches (one touching more than Spread, or not finite, is tried with every
+  // draw). Two boxes that overlap share a cell, as floor(x / side) never decreases with x, so a
+  // draw meets every box it overlaps; overlaps() then decides as before.
+  constexpr s64 Spread = 64;
+  double side = 0.0;
+  absl::flat_hash_map<std::array<s32, 3>, std::vector<u32>> boxGrid;
+  std::vector<u32> everywhere;
+  const auto cells_of = [&side](const Box& b, std::array<s32, 3>& lo, std::array<s32, 3>& hi) {
+    s64 count = 1;
+    for (int c = 0; c < 3; ++c) {
+      const double l = std::floor(static_cast<double>(b.lo[c]) / side);
+      const double h = std::floor(static_cast<double>(b.hi[c]) / side);
+      if (!(l >= -1e9 && h <= 1e9 && l <= h)) {
+        return false;
+      }
+      lo[c] = static_cast<s32>(l);
+      hi[c] = static_cast<s32>(h);
+      count *= static_cast<s64>(hi[c]) - lo[c] + 1;
+      if (count > Spread) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (filter && rigidBoxes.size() > FewRigid) {
+    std::vector<float> widths;
+    widths.reserve(rigidBoxes.size());
+    for (const auto& b : rigidBoxes) {
+      widths.push_back(std::max({b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]}));
+    }
+    std::nth_element(widths.begin(), widths.begin() + static_cast<ptrdiff_t>(widths.size() / 2), widths.end());
+    side = widths[widths.size() / 2];
+    if (!(side > 0.0 && std::isfinite(side))) {
+      side = 1.0;
+    }
+    for (u32 k = 0; k < rigidBoxes.size(); ++k) {
+      std::array<s32, 3> lo;
+      std::array<s32, 3> hi;
+      if (!cells_of(rigidBoxes[k], lo, hi)) {
+        everywhere.push_back(k);
+        continue;
+      }
+      for (s32 x = lo[0]; x <= hi[0]; ++x) {
+        for (s32 y = lo[1]; y <= hi[1]; ++y) {
+          for (s32 z = lo[2]; z <= hi[2]; ++z) {
+            boxGrid[std::array<s32, 3>{x, y, z}].push_back(k);
+          }
+        }
+      }
+    }
+  }
+  const auto near_rigid = [&](const DrawRecord& d) {
+    const Box box = box_of(d);
+    const auto hits = [&](u32 k) { return overlaps(box, rigidBoxes[k]); };
+    std::array<s32, 3> lo;
+    std::array<s32, 3> hi;
+    if (rigidBoxes.size() <= FewRigid || !cells_of(box, lo, hi)) {
+      return std::any_of(rigidBoxes.begin(), rigidBoxes.end(), [&](const Box& r) { return overlaps(box, r); });
+    }
+    if (std::any_of(everywhere.begin(), everywhere.end(), hits)) {
+      return true;
+    }
+    for (s32 x = lo[0]; x <= hi[0]; ++x) {
+      for (s32 y = lo[1]; y <= hi[1]; ++y) {
+        for (s32 z = lo[2]; z <= hi[2]; ++z) {
+          const auto it = boxGrid.find(std::array<s32, 3>{x, y, z});
+          if (it != boxGrid.end() && std::any_of(it->second.begin(), it->second.end(), hits)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  std::vector<Spot> spots;
+  std::vector<Member> members;
+  // The grid's cells are two of Near a side (a cell of Near, halved: floor(floor(x / Near) / 2)),
+  // so a spot's neighbours within one cell of Near lie in two of its cells each way, eight in
+  // all where cells of Near took 27 lookups.
+  const auto pair_cell = [](const std::array<s32, 3>& c) { return std::array<s32, 3>{c[0] >> 1, c[1] >> 1, c[2] >> 1}; };
+  // The pair cells filled, as bits of a 32 KB array by a hash of the cell: a rigid spot's
+  // neighbour cells are mostly empty, and a clear bit answers for one without a lookup in the
+  // grid. In the opening's busiest stretch seven lookups in eight find nothing, and the bits
+  // answer for 97% of those; the grid's hash map was 7.5% of the game thread on an Odin 2
+  // Portal there.
+  constexpr u32 FilledBits = 1u << 18;
+  static std::vector<u64> filled(FilledBits / 64);
+  std::fill(filled.begin(), filled.end(), 0);
+  const auto filled_bit = [](const std::array<s32, 3>& c) {
+    u64 h = static_cast<u32>(c[0]) * 0x9E3779B97F4A7C15ull ^ static_cast<u32>(c[1]) * 0xC2B2AE3D27D4EB4Full ^
+            static_cast<u32>(c[2]) * 0x165667B19E3779F9ull;
+    return static_cast<u32>(h >> 46); // the top 18 bits
+  };
+  // The grid (pair cell -> its newest spot) in shards by the cell's hash, each built on a worker:
+  // a shard goes through the vertices in draw order, as the one loop did, and makes its own
+  // cells' spots, in the order the loop made them. On the deck of Alfonso's ship (tick 7000)
+  // nearly every piece turns, and its 39,000 vertices all went in the grid on one thread.
+  constexpr u32 Shards = 4;
+  const u32 shardCount = std::bit_floor(static_cast<u32>(std::min<size_t>(Shards, sWorkers.threads() + 1)));
+  const auto shard_of = [&filled_bit, shardCount](const std::array<s32, 3>& pc) { return filled_bit(pc) & (shardCount - 1); };
+  struct Shard {
+    absl::flat_hash_map<std::array<s32, 3>, s32> grid; // pair cell -> its newest spot (the shard's, then all's)
+    std::vector<Spot> spots;                            // members are the shard's
+    std::vector<u32> madeAt;                            // the place (vertex) each spot was made at
+    std::vector<Member> members;
+    std::vector<s32> number; // a spot's place in spots
+    s32 firstMember = 0;     // where its members go in members
+  };
+  std::array<Shard, Shards> shards;
+  const size_t drawCount = sDraws.size();
+  std::vector<u8> inGrid(drawCount);
+  sWorkers.run(drawCount, 256, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      const auto& d = sDraws[i];
+      inGrid[i] = seamed(d) && (!filter || d.rigid || near_rigid(d));
+    }
+  });
+  std::vector<u32> firstPlace(drawCount + 1);
+  for (size_t i = 0; i < drawCount; ++i) {
+    firstPlace[i + 1] = firstPlace[i] + (inGrid[i] ? sDraws[i].key.vtxCount : 0);
+  }
+  const u32 places = firstPlace[drawCount];
+  // Each vertex's half-way place, cell, shard and spot (the shard's), by its place.
+  std::vector<std::array<float, 3>> halfWay(places);
+  std::vector<std::array<s32, 3>> nearCell(places);
+  std::vector<u8> shardOf(places);
+  std::vector<u32> drawOf(places);
+  sWorkers.run(drawCount, 64, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      if (!inGrid[i]) {
+        continue;
+      }
+      const auto& d = sDraws[i];
+      const auto* curPositions = arrays(d).second;
+      const Turns turns = turns_of(d);
+      for (u32 v = 0; v < d.key.vtxCount; ++v) {
+        const u32 place = firstPlace[i] + v;
+        drawOf[place] = static_cast<u32>(i);
+        half_way(d, turns, v, halfWay[place].data());
+        nearCell[place] = cell(&(*curPositions)[d.first + v * 3]);
+        shardOf[place] = static_cast<u8>(shard_of(pair_cell(nearCell[place])));
+      }
+    }
+  });
+  sWorkers.run(shardCount, 1, [&](size_t begin, size_t end) {
+    for (size_t k = begin; k < end; ++k) {
+      Shard& shard = shards[k];
+      if (!filter) {
+        shard.grid.reserve(places / shardCount);
+      }
+      for (u32 place = 0; place < places; ++place) {
+        if (shardOf[place] != k) {
+          continue;
+        }
+        const u32 i = drawOf[place];
+        const u32 v = place - firstPlace[i];
+        const auto& d = sDraws[i];
+        const auto [prevPositions, curPositions] = arrays(d);
+        const float* a = &(*prevPositions)[sPrevDraws[d.match].first + v * 3];
+        const float* b = &(*curPositions)[d.first + v * 3];
+        const std::array<float, 3>& turned = halfWay[place];
+        const auto& near = nearCell[place];
+        s32& first = shard.grid.try_emplace(pair_cell(near), -1).first->second;
+        s32 at = first;
+        for (; at >= 0; at = shard.spots[at].nextInCell) {
+          const Spot& spot = shard.spots[at];
+          if (spot.rigid == d.rigid && std::memcmp(spot.cur.data(), b, sizeof(spot.cur)) == 0 &&
+              std::memcmp(spot.prev.data(), a, sizeof(spot.prev)) == 0 && spot.turned == turned) {
+            break;
+          }
+        }
+        if (at < 0) {
+          at = static_cast<s32>(shard.spots.size());
+          shard.spots.push_back({{a[0], a[1], a[2]},
+                                 {b[0], b[1], b[2]},
+                                 turned,
+                                 {0.5f * (a[0] + b[0]), 0.5f * (a[1] + b[1]), 0.5f * (a[2] + b[2])},
+                                 d.rigid,
+                                 first,
+                                 -1,
+                                 -1,
+                                 near});
+          shard.madeAt.push_back(place);
+          first = at;
+        }
+        Spot& spot = shard.spots[at];
+        if (spot.lastMember < 0 || shard.members[spot.lastMember].draw != i) {
+          const auto member = static_cast<s32>(shard.members.size());
+          shard.members.push_back({i, v, -1});
+          (spot.lastMember < 0 ? spot.firstMember : shard.members[spot.lastMember].next) = member;
+          spot.lastMember = member;
+        }
+      }
+      shard.number.resize(shard.spots.size());
+    }
+  });
+  // The spots numbered as the one loop made them, in the order of the places they were made at
+  // (each shard's in order), and their members put after one another, shard by shard.
+  {
+    std::array<size_t, Shards> next{};
+    s32 count = 0;
+    for (;;) {
+      u32 best = shardCount;
+      for (u32 k = 0; k < shardCount; ++k) {
+        if (next[k] < shards[k].madeAt.size() &&
+            (best == shardCount || shards[k].madeAt[next[k]] < shards[best].madeAt[next[best]])) {
+          best = k;
+        }
+      }
+      if (best == shardCount) {
+        break;
+      }
+      shards[best].number[next[best]++] = count++;
+    }
+    spots.resize(static_cast<size_t>(count));
+    s32 memberCount = 0;
+    for (auto& shard : shards) {
+      shard.firstMember = memberCount;
+      memberCount += static_cast<s32>(shard.members.size());
+    }
+    members.resize(static_cast<size_t>(memberCount));
+  }
+  sWorkers.run(shardCount, 1, [&](size_t begin, size_t end) {
+    for (size_t k = begin; k < end; ++k) {
+      const Shard& shard = shards[k];
+      const auto member = [&shard](s32 m) { return m < 0 ? m : m + shard.firstMember; };
+      for (size_t local = 0; local < shard.spots.size(); ++local) {
+        Spot spot = shard.spots[local];
+        if (spot.nextInCell >= 0) {
+          spot.nextInCell = shard.number[spot.nextInCell];
+        }
+        spot.firstMember = member(spot.firstMember);
+        spot.lastMember = member(spot.lastMember);
+        spots[shard.number[local]] = spot;
+      }
+      for (size_t m = 0; m < shard.members.size(); ++m) {
+        Member copy = shard.members[m];
+        copy.next = member(copy.next);
+        members[shard.firstMember + m] = copy;
+      }
+    }
+  });
+  for (const auto& spot : spots) {
+    const u32 bit = filled_bit(pair_cell(spot.cell));
+    filled[bit >> 6] |= 1ull << (bit & 63);
+  }
+  sWorkers.run(shardCount, 1, [&](size_t begin, size_t end) {
+    for (size_t k = begin; k < end; ++k) {
+      for (auto& [pc, first] : shards[k].grid) {
+        first = shards[k].number[first];
+      }
+    }
+  });
   const auto gap = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
     return std::max({std::abs(x[0] - y[0]), std::abs(x[1] - y[1]), std::abs(x[2] - y[2])});
   };
@@ -3013,21 +3931,42 @@ void settle_seams() noexcept {
     bool turnedB; // b turned, a straight
   };
   std::vector<Seam> seams;
-  for (u32 a = 0; a < spots.size(); ++a) {
+  // One spot's seams with their order as cells of Near found them: by the neighbour cell
+  // (dx, dy, dz in turn), then newest spot first, as each cell's list runs. Spots are searched
+  // on the workers in chunks, and the chunks' seams joined in spot order.
+  constexpr size_t SpotGrain = 512;
+  std::vector<std::vector<Seam>> seamsByChunk((spots.size() + SpotGrain - 1) / SpotGrain);
+  sWorkers.run(spots.size(), SpotGrain, [&](size_t begin, size_t end) {
+  auto& chunkSeams = seamsByChunk[begin / SpotGrain];
+  std::vector<std::pair<u32, Seam>> found;
+  for (u32 a = static_cast<u32>(begin); a < end; ++a) {
     const Spot& p = spots[a];
     if (!p.rigid) {
       continue;
     }
-    const auto at = cell(p.cur.data());
-    for (s32 dx = -1; dx <= 1; ++dx) {
-      for (s32 dy = -1; dy <= 1; ++dy) {
-        for (s32 dz = -1; dz <= 1; ++dz) {
-          const auto it = grid.find(std::array<s32, 3>{at[0] + dx, at[1] + dy, at[2] + dz});
+    const auto& at = p.cell;
+    found.clear();
+    for (s32 cx = (at[0] - 1) >> 1; cx <= (at[0] + 1) >> 1; ++cx) {
+      for (s32 cy = (at[1] - 1) >> 1; cy <= (at[1] + 1) >> 1; ++cy) {
+        for (s32 cz = (at[2] - 1) >> 1; cz <= (at[2] + 1) >> 1; ++cz) {
+          const std::array<s32, 3> pc{cx, cy, cz};
+          const u32 bit = filled_bit(pc);
+          if (!(filled[bit >> 6] >> (bit & 63) & 1)) {
+            continue;
+          }
+          const auto& grid = shards[shard_of(pc)].grid;
+          const auto it = grid.find(pc);
           if (it == grid.end()) {
             continue;
           }
           for (s32 b = it->second; b >= 0; b = spots[b].nextInCell) {
             const Spot& q = spots[b];
+            const s32 dx = q.cell[0] - at[0];
+            const s32 dy = q.cell[1] - at[1];
+            const s32 dz = q.cell[2] - at[2];
+            if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || dz < -1 || dz > 1) {
+              continue; // in a pair cell searched, but not a cell of Near beside this one
+            }
             if ((q.rigid && static_cast<u32>(b) < a) || gap(p.cur, q.cur) > Near || gap(p.prev, q.prev) > Near) {
               continue;
             }
@@ -3043,12 +3982,22 @@ void settle_seams() noexcept {
             const Seam seam{a, static_cast<u32>(b), q.rigid && parts(p.turned, q.turned), parts(p.turned, q.straight),
                             q.rigid && parts(p.straight, q.turned)};
             if (seam.turnedBoth || seam.turnedA || seam.turnedB) {
-              seams.push_back(seam);
+              found.emplace_back(static_cast<u32>((dx + 1) * 9 + (dy + 1) * 3 + (dz + 1)), seam);
             }
           }
         }
       }
     }
+    std::sort(found.begin(), found.end(), [](const auto& x, const auto& y) {
+      return x.first != y.first ? x.first < y.first : x.second.b > y.second.b;
+    });
+    for (const auto& f : found) {
+      chunkSeams.push_back(f.second);
+    }
+  }
+  });
+  for (const auto& chunkSeams : seamsByChunk) {
+    seams.insert(seams.end(), chunkSeams.begin(), chunkSeams.end());
   }
   u32 straightened = 0;
   const auto straighten = [&](const Member& at, const Member& other) {
@@ -3182,10 +4131,8 @@ void match() noexcept {
     }
     return as;
   };
-  absl::flat_hash_map<Key, std::vector<u32>> byKey;
-  for (u32 i = 0; i < sPrevious.size(); ++i) {
-    byKey[sPrevious[i].key].push_back(i);
-  }
+  IndexGroups<Key> byKey;
+  byKey.build(static_cast<u32>(sPrevious.size()), [](u32 i) { return sPrevious[i].key; });
   std::vector<bool> used(sPrevious.size(), false);
   u32 matched = 0;
   u32 rejected = 0;
@@ -3207,13 +4154,13 @@ void match() noexcept {
     std::vector<Offer> anyOffers;
     for (u32 i = 0; i < sCurrent.size(); ++i) {
       const auto& r = sCurrent[i];
-      const auto it = byKey.find(r.key);
-      if (it == byKey.end() || it->second.size() > static_cast<size_t>(sTunables.nearestMax)) {
+      const auto group = byKey.find(r.key);
+      if (group.empty() || group.size() > static_cast<size_t>(sTunables.nearestMax)) {
         continue;
       }
       Offers same;
       Offers any;
-      for (const u32 idx : it->second) {
+      for (const u32 idx : group) {
         const Offer offer{pair_distance2(sPrevious[idx], r), look_distance(sPrevious[idx].look, r.look), i, idx,
                           sPrevious[idx].textures != r.textures};
         if (sPrevious[idx].textures == r.textures) {
@@ -3250,11 +4197,10 @@ void match() noexcept {
     if (r.match >= 0) {
       continue;
     }
-    const auto it = byKey.find(r.key);
-    if (it == byKey.end()) {
+    const auto candidates = byKey.find(r.key);
+    if (candidates.empty()) {
       continue;
     }
-    const auto& candidates = it->second;
     s32 best = -1;
     if (candidates.size() > static_cast<size_t>(sTunables.nearestMax)) {
       if (pass == 0) {
@@ -3520,7 +4466,7 @@ void merge_reads() noexcept {
     }
   }
   sReads.resize(out);
-  sReadSet.clear();
+  forget_reads_seen();
 }
 
 // Decodes bytes [offset, end) of the kept stream.
@@ -3577,7 +4523,9 @@ void note_read(const void* data, size_t size) noexcept {
   }
   const auto begin = reinterpret_cast<uintptr_t>(data);
   const std::pair<uintptr_t, uintptr_t> range{begin, begin + size};
-  if (sReadSet.insert(range).second) {
+  auto& seen = sReadSeen[((begin >> 4) ^ (begin >> 13) ^ size) & (ReadSeenSize - 1)];
+  if (seen != range) {
+    seen = range;
     sReads.push_back(range);
   }
 }
@@ -3817,8 +4765,17 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
   }
   DrawRecord probe;
   u32 uvOffset;
-  if (vtxCount == 0 || vtxSize == 0 || !position_layout(fmt, probe, uvOffset)) {
-    if (sRecording && probe.uvCount != 0) {
+  if (!sRecording) {
+    // A replay needs only whether the draw has a position of its own (position_layout's
+    // answer): the rest of its layout is in its record. Walking every attribute for it was
+    // 0.6% of the game thread on an Odin 2 Portal in the opening's busiest stretch.
+    const auto posDesc = g_gxState.vtxDesc[GX_VA_POS];
+    const u32 posCount = comp_cnt_count(GX_VA_POS, g_gxState.vtxFmts[fmt].attrs[GX_VA_POS].cnt);
+    if (vtxCount == 0 || vtxSize == 0 || posDesc != GX_DIRECT || (posCount != 2 && posCount != 3)) {
+      return data;
+    }
+  } else if (vtxCount == 0 || vtxSize == 0 || !position_layout(fmt, probe, uvOffset)) {
+    if (probe.uvCount != 0) {
       ++sUvUnpaired;
     }
     return data;
@@ -3842,11 +4799,13 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     float lo[3] = {INFINITY, INFINITY, INFINITY};
     float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
     const u8 size = probe.posType == GX_F32 ? 4 : probe.posType >= GX_U16 ? 2 : 1;
+    sPositions.resize(probe.first + size_t(3) * vtxCount); // grown once, not a float at a time
+    float* out = sPositions.data() + probe.first;
     for (u32 v = 0; v < vtxCount; ++v) {
       const u8* p = data + v * vtxSize + probe.posOffset;
       for (u32 c = 0; c < 3; ++c) {
         const float value = c < probe.posCount ? read_comp(p + c * size, probe.posType, probe.posFrac) : 0.f;
-        sPositions.push_back(value);
+        *out++ = value;
         lo[c] = std::min(lo[c], value);
         hi[c] = std::max(hi[c], value);
       }
@@ -3906,14 +4865,20 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
   const bool world = cur.world && sCameraBlend;
   const std::vector<float>& prevPositions = world ? sPrevWorldPositions : sPrevPositions;
   const std::vector<float>& curPositions = world ? sWorldPositions : sPositions;
+  // The draw's layout and turn in locals: the writes go through bytes, which may be
+  // anything, so read from the record they would be read again for every vertex.
+  const u32 posCount = cur.posCount;
+  const u8 posType = cur.posType;
+  const u8 posFrac = cur.posFrac;
+  const u32 posOffset = cur.posOffset;
   const auto put = [&](u8* p, const float* value) {
     float viewed[3];
     if (world) {
       transform_point(sRelViews[cur.view], value, viewed);
       value = viewed;
     }
-    for (u32 c = 0; c < cur.posCount; ++c) {
-      write_comp(p + c * size, cur.posType, cur.posFrac, value[c]);
+    for (u32 c = 0; c < posCount; ++c) {
+      write_comp(p + c * size, posType, posFrac, value[c]);
     }
   };
   if (t == 1.f || (cur.world && !sCameraBlend)) {
@@ -3925,29 +4890,38 @@ const u8* vertices(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, co
     // above 1 the turn carries on along the same arc.
     const M3 full = axis_angle(cur.axis, cur.angle);
     const M3 part = axis_angle(cur.axis, cur.angle * t);
+    const float pivot[3] = {cur.pivot[0], cur.pivot[1], cur.pivot[2]};
+    const float axis[3] = {cur.axis[0], cur.axis[1], cur.axis[2]};
+    const float slide = cur.slide;
+    const float* prevAt = &prevPositions[prev.first];
+    const float* curAt = &curPositions[cur.first];
+    u8* scratch = sVertexScratch.data();
     for (u32 v = 0; v < vtxCount; ++v) {
-      u8* p = sVertexScratch.data() + v * vtxSize + cur.posOffset;
-      const float* a = &prevPositions[prev.first + v * 3];
-      const float* b = &curPositions[cur.first + v * 3];
-      const float rel[3] = {a[0] - cur.pivot[0], a[1] - cur.pivot[1], a[2] - cur.pivot[2]};
+      u8* p = scratch + v * vtxSize + posOffset;
+      const float* a = prevAt + v * 3;
+      const float* b = curAt + v * 3;
+      const float rel[3] = {a[0] - pivot[0], a[1] - pivot[1], a[2] - pivot[2]};
       float turned[3];
       float partly[3];
       apply(full, rel, turned);
       apply(part, rel, partly);
       float value[3] = {};
-      for (u32 c = 0; c < cur.posCount; ++c) {
-        const float fit = turned[c] + cur.pivot[c] + cur.slide * cur.axis[c];
-        value[c] = partly[c] + cur.pivot[c] + t * cur.slide * cur.axis[c] + t * (b[c] - fit);
+      for (u32 c = 0; c < posCount; ++c) {
+        const float fit = turned[c] + pivot[c] + slide * axis[c];
+        value[c] = partly[c] + pivot[c] + t * slide * axis[c] + t * (b[c] - fit);
       }
       put(p, value);
     }
   } else {
+    const float* prevAt = &prevPositions[prev.first];
+    const float* curAt = &curPositions[cur.first];
+    u8* scratch = sVertexScratch.data();
     for (u32 v = 0; v < vtxCount; ++v) {
-      u8* p = sVertexScratch.data() + v * vtxSize + cur.posOffset;
-      const float* a = &prevPositions[prev.first + v * 3];
-      const float* b = &curPositions[cur.first + v * 3];
+      u8* p = scratch + v * vtxSize + posOffset;
+      const float* a = prevAt + v * 3;
+      const float* b = curAt + v * 3;
       float value[3] = {};
-      for (u32 c = 0; c < cur.posCount; ++c) {
+      for (u32 c = 0; c < posCount; ++c) {
         value[c] = a[c] + (b[c] - a[c]) * t;
       }
       put(p, value);
@@ -4067,6 +5041,35 @@ void before_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
   place();
 }
 
+// What blend_uniform wrote for one record in one picture. A record is a distinct state
+// (matrices, colours, fog, texture matrices) and many draws share one: in the opening about
+// 1,000 uniform builds a picture blend some 55 records. The blend depends only on the record,
+// its match and the picture (motion, looks, views), so the first build of a record in a
+// picture works it out and the others copy what it wrote.
+struct BlendMemo {
+  u64 picture = 0; // sBlendPicture when written; 0 never
+  bool matrices = false;
+  bool proj = false;
+  bool colors = false;
+  bool fog = false;
+  bool texMatrices = false;
+  bool looksBlended = false;
+  decltype(GXState::pnMtx) pnMtx;
+  decltype(GXState::proj) projMtx;
+  decltype(GXState::colorRegs) colorRegs;
+  decltype(GXState::kcolors) kcolors;
+  std::array<decltype(ColorChannelState::matColor), MaxColorChannels> mat;
+  std::array<decltype(ColorChannelState::ambColor), MaxColorChannels> amb;
+  decltype(FogState::color) fogColor;
+  float fogA;
+  float fogB;
+  float fogC;
+  decltype(GXState::texMtxs) texMtxs;
+  decltype(GXState::ptTexMtxs) ptTexMtxs;
+};
+std::vector<BlendMemo> sBlendMemos; // by record
+u64 sBlendPicture = 0;              // counts replays: each picture's memos are its own
+
 // A replay's blend of the uniform about to be built, from the record of the first decode
 // that has the same key and state.
 void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
@@ -4084,17 +5087,54 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
     return;
   }
   const Record& prev = sPrevious[cur.match];
-  swap_begin();
+  auto& state = g_gxState;
+  if (sBlendMemos.size() < sCurrent.size()) {
+    sBlendMemos.resize(sCurrent.size());
+  }
+  BlendMemo& memo = sBlendMemos[it->second];
+  if (memo.picture == sBlendPicture) {
+    swap_begin((memo.matrices ? SwapMatrices : 0) | (memo.proj ? SwapProj : 0) | (memo.colors ? SwapColors : 0) |
+               (memo.fog ? SwapFog : 0) | (memo.texMatrices ? SwapTex : 0));
+    if (memo.matrices) {
+      state.pnMtx = memo.pnMtx;
+    }
+    if (memo.proj) {
+      state.proj = memo.projMtx;
+    }
+    if (memo.colors) {
+      state.colorRegs = memo.colorRegs;
+      state.kcolors = memo.kcolors;
+      for (u32 i = 0; i < MaxColorChannels; ++i) {
+        state.colorChannelState[i].matColor = memo.mat[i];
+        state.colorChannelState[i].ambColor = memo.amb[i];
+      }
+    }
+    if (memo.fog) {
+      state.fog.color = memo.fogColor;
+      state.fog.a = memo.fogA;
+      state.fog.b = memo.fogB;
+      state.fog.c = memo.fogC;
+    }
+    if (memo.texMatrices) {
+      state.texMtxs = memo.texMtxs;
+      state.ptTexMtxs = memo.ptTexMtxs;
+    }
+    sStats.looksBlended += memo.looksBlended;
+    ++sStats.blended;
+    return;
+  }
+  memo = BlendMemo{};
+  memo.picture = sBlendPicture;
   // Blend from where the draw was a tick ago (t = 0) to where it is now (t = 1), or carry
   // on ahead of it (t above 1). At 1 the state already holds the tick's own matrices.
   const float t = sMotion;
   const float lt = sLooks;
-  auto& state = g_gxState;
   const auto& turns = sTurns[it->second];
   if (t != 1.f && cur.world) {
     // camera=1: blended in world space (where the record's turns were worked out) and put
     // back under the tick's view; place() then puts it under the picture's camera.
     if (sCameraBlend) {
+      swap_begin(SwapMatrices);
       const auto& wa = sPrevWorldRecords[cur.match];
       const auto& wb = sWorldRecords[it->second];
       const Affine& view = sRelViews[cur.view];
@@ -4102,14 +5142,20 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
         state.pnMtx[i].pos = compose(view, blend_matrix(wa.pos[i], wb.pos[i], turns[i], t));
         state.pnMtx[i].nrm = compose(view, blend_matrix(wa.nrm[i], wb.nrm[i], turns[MaxPnMtx + i], t), true);
       }
+      memo.matrices = true;
     }
+    swap_begin(SwapProj);
     state.proj = lerp(prev.m.proj, cur.m.proj, t);
+    memo.proj = true;
   } else if (t != 1.f) {
+    swap_begin(SwapMatrices | SwapProj);
     for (u32 i = 0; i < MaxPnMtx; ++i) {
       state.pnMtx[i].pos = blend_matrix(prev.m.pos[i], cur.m.pos[i], turns[i], t);
       state.pnMtx[i].nrm = blend_matrix(prev.m.nrm[i], cur.m.nrm[i], turns[MaxPnMtx + i], t);
     }
+    memo.matrices = true;
     state.proj = lerp(prev.m.proj, cur.m.proj, t);
+    memo.proj = true;
   }
   if (sTunables.colors != 0.f) {
     const Look& a = prev.look;
@@ -4119,6 +5165,7 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
     // A pair that samples other textures is another material (or a flipbook's next texture):
     // its colours and fog are a switch, shown as the tick has them.
     if (lt != 1.f && prev.textures == cur.textures) {
+      swap_begin(SwapColors);
       for (u32 i = 0; i < MaxTevRegs; ++i) {
         state.colorRegs[i] = blend_color(a.colorRegs[i], b.colorRegs[i], lt);
       }
@@ -4129,29 +5176,100 @@ void blend_uniform(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
         state.colorChannelState[i].matColor = blend_color(a.mat[i], b.mat[i], lt);
         state.colorChannelState[i].ambColor = blend_color(a.amb[i], b.amb[i], lt);
       }
+      memo.colors = true;
       // The fog's range goes with its colour: when the colour switches, so does the range.
       if (a.fogType == b.fogType && !fog_switched(a.fogColor, b.fogColor)) {
+        swap_begin(SwapFog);
         state.fog.color = blend_color(a.fogColor, b.fogColor, lt);
         state.fog.a = a.fogA + (b.fogA - a.fogA) * lt;
         state.fog.b = a.fogB + (b.fogB - a.fogB) * lt;
         state.fog.c = a.fogC + (b.fogC - a.fogC) * lt;
+        memo.fog = true;
       }
     }
     if (t != 1.f) {
+      swap_begin(SwapTex);
       for (u32 i = 0; i < MaxTexMtx; ++i) {
         state.texMtxs[i] = blend_tex_mtx(a.texMtxs[i], b.texMtxs[i], t);
       }
       for (u32 i = 0; i < MaxPTTexMtx; ++i) {
         state.ptTexMtxs[i] = blend_tex_mtx(a.ptTexMtxs[i], b.ptTexMtxs[i], t);
       }
+      memo.texMatrices = true;
     }
     if (look_distance(a, b) != 0.f || color_distance(a.fogColor, b.fogColor) != 0.f ||
         std::memcmp(a.texMtxs.data(), b.texMtxs.data(), sizeof(a.texMtxs)) != 0 ||
         std::memcmp(a.ptTexMtxs.data(), b.ptTexMtxs.data(), sizeof(a.ptTexMtxs)) != 0) {
       ++sStats.looksBlended;
+      memo.looksBlended = true;
     }
   }
+  if (memo.matrices) {
+    memo.pnMtx = state.pnMtx;
+  }
+  if (memo.proj) {
+    memo.projMtx = state.proj;
+  }
+  if (memo.colors) {
+    memo.colorRegs = state.colorRegs;
+    memo.kcolors = state.kcolors;
+    for (u32 i = 0; i < MaxColorChannels; ++i) {
+      memo.mat[i] = state.colorChannelState[i].matColor;
+      memo.amb[i] = state.colorChannelState[i].ambColor;
+    }
+  }
+  if (memo.fog) {
+    memo.fogColor = state.fog.color;
+    memo.fogA = state.fog.a;
+    memo.fogB = state.fog.b;
+    memo.fogC = state.fog.c;
+  }
+  if (memo.texMatrices) {
+    memo.texMtxs = state.texMtxs;
+    memo.ptTexMtxs = state.ptTexMtxs;
+  }
   ++sStats.blended;
+}
+
+// aurora_replay_set_lens on a perspective projection about to be built into a uniform: the
+// screen scaled about its centre by sZoom (the x and y rows, their off-centre terms with them),
+// and the far plane and perspective fog moved out by sReach with the near plane kept. GX's
+// perspective rows are [p0 0 p1 0], [0 p2 p3 0], [0 0 p4 p5], [0 0 -1 0] with p4 = -n/(f-n)
+// and p5 = -fn/(f-n), so the depth fog reads is P - Q/D at distance D, with P = 1 - p4 and
+// Q = -p5; fog's a / (b - depth) stays the same function of D under a new
+// projection with a' = a Q'/Q and b' = P' + (Q'/Q)(b - P), and is K D (K = a/Q) when b = P, so
+// fog that starts d further out has c' = c + K d.
+void lens(GXState& state) noexcept {
+  swap_begin(SwapProj);
+  auto& proj = state.proj;
+  if (sZoom != 1.f) {
+    proj.m0[0] *= sZoom;
+    proj.m0[2] *= sZoom;
+    proj.m1[1] *= sZoom;
+    proj.m1[2] *= sZoom;
+  }
+  const float p4 = proj.m2[2];
+  const float p5 = proj.m2[3];
+  if (sReach != 0.f && p4 != 0.f && p4 != 1.f) {
+    const float f = p5 / p4;
+    const float n = -p4 * f / (1.f - p4);
+    const float far = f + sReach;
+    if (far > n) {
+      proj.m2[2] = -n / (far - n);
+      proj.m2[3] = -far * n / (far - n);
+    }
+  }
+  const bool perspectiveFog = state.fog.type != GX_FOG_NONE && (state.fog.type & 0x08) == 0;
+  const float q = -p5;
+  if (perspectiveFog && q != 0.f) {
+    swap_begin(SwapFog);
+    const float ratio = -proj.m2[3] / q;
+    const float k = state.fog.a / q;
+    state.fog.b = (1.f - proj.m2[2]) + ratio * (state.fog.b - (1.f - p4));
+    state.fog.a *= ratio;
+    state.fog.c += k * sReach;
+  }
+  ++sStats.drawsPlaced;
 }
 
 // A replay's placing of the uniform about to be built: a hidden task's draws collapse to a
@@ -4163,8 +5281,8 @@ void place() noexcept {
     return;
   }
   auto& state = g_gxState;
-  if (sTask != 0 && sHidden.contains(sTask)) {
-    swap_begin();
+  if ((sTask != 0 && sHidden.contains(sTask)) || (sHide2d && sTask == 0 && state.projType == GX_ORTHOGRAPHIC)) {
+    swap_begin(SwapMatrices);
     for (auto& m : state.pnMtx) {
       m.pos = Affine{};
     }
@@ -4176,6 +5294,9 @@ void place() noexcept {
     return;
   }
   const Placement& p = sPlacements[v];
+  if (sLens && p.last) {
+    lens(state);
+  }
   const Affine* move = nullptr;
   if (sTask != 0 && !sMoves.empty()) {
     const auto found = sMoves.find(sTask);
@@ -4187,7 +5308,7 @@ void place() noexcept {
     return;
   }
   const Affine delta = move != nullptr ? compose(p.camera, compose(relative_move(*move, sAnchor), p.inverse)) : p.delta;
-  swap_begin();
+  swap_begin(SwapMatrices | SwapLights);
   for (auto& m : state.pnMtx) {
     m.pos = compose(delta, m.pos);
     m.nrm = compose(delta, m.nrm, true);
@@ -4215,8 +5336,10 @@ void prepare_placements() noexcept {
                  !sViews.empty() && sViews.size() == sPrevViews.size() && sRelViews.size() == sViews.size();
   sPlacements.assign(sRelViews.size(), Placement{});
   const bool anyMoves = !sMoves.empty();
+  sLens = sZoom != 1.f || sReach != 0.f;
   for (size_t v = 0; v < sRelViews.size(); ++v) {
     Placement& p = sPlacements[v];
+    p.last = std::memcmp(&sViews[v], &sViews.back(), sizeof(Affine)) == 0;
     p.invertible = sRelInvertible[v] != 0;
     if (!p.invertible) {
       continue;
@@ -4239,16 +5362,59 @@ void prepare_placements() noexcept {
     }
     sPlacing |= moved;
   }
-  sPlacing |= !sHidden.empty() || (anyMoves && !sViews.empty());
+  sPlacing |= !sHidden.empty() || (anyMoves && !sViews.empty()) || sHide2d || (sLens && !sViews.empty());
+}
+
+namespace {
+AuroraReplayStats sProbeStats{};
+} // namespace
+
+void before_uniform_probe(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount) noexcept {
+  sProbeStats = sStats;
+  before_uniform(prim, fmt, vtxCount);
+}
+
+void after_uniform_probe() noexcept {
+  after_uniform();
+  sStats = sProbeStats;
 }
 
 void after_uniform() noexcept {
-  if (sSwapped) {
-    load_matrices(sSaved);
-    load_look(sSavedLook);
-    g_gxState.lights = sSavedLights;
-    sSwapped = false;
+  if (sSwapped == 0) {
+    return;
   }
+  auto& state = g_gxState;
+  if (sSwapped & SwapMatrices) {
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      state.pnMtx[i].pos = sSaved.pos[i];
+      state.pnMtx[i].nrm = sSaved.nrm[i];
+    }
+  }
+  if (sSwapped & SwapProj) {
+    state.proj = sSaved.proj;
+  }
+  if (sSwapped & SwapColors) {
+    state.colorRegs = sSavedLook.colorRegs;
+    state.kcolors = sSavedLook.kcolors;
+    for (u32 i = 0; i < MaxColorChannels; ++i) {
+      state.colorChannelState[i].matColor = sSavedLook.mat[i];
+      state.colorChannelState[i].ambColor = sSavedLook.amb[i];
+    }
+  }
+  if (sSwapped & SwapFog) {
+    state.fog.color = sSavedLook.fogColor;
+    state.fog.a = sSavedLook.fogA;
+    state.fog.b = sSavedLook.fogB;
+    state.fog.c = sSavedLook.fogC;
+  }
+  if (sSwapped & SwapTex) {
+    state.texMtxs = sSavedLook.texMtxs;
+    state.ptTexMtxs = sSavedLook.ptTexMtxs;
+  }
+  if (sSwapped & SwapLights) {
+    state.lights = sSavedLights;
+  }
+  sSwapped = 0;
 }
 
 } // namespace aurora::gx::replay
@@ -4280,7 +5446,7 @@ void aurora_replay_enable(bool enabled) {
     sPrevArrayBytes = {};
     sTurns = {};
     sReads = {};
-    sReadSet = {};
+    forget_reads_seen();
     sViews = {};
     sPrevViews = {};
     sPrevTurns = {};
@@ -4363,7 +5529,7 @@ void aurora_replay_begin_tick() {
   sMarks.clear();
   sMarkBytes.clear();
   sReads.clear();
-  sReadSet.clear();
+  forget_reads_seen();
   sStart = snapshot();
   fifo::save_draw_cache(0);
   sCapturing = true;
@@ -4422,6 +5588,7 @@ bool aurora_replay_draw_at(float motion, float looks) {
     g_gxState.dirty |= DirtyUniform; // the first draw's uniform is built under the placement
   }
   sDrawIndex = 0;
+  ++sBlendPicture;
   sReplaying = true;
   decode(sCapture);
   sReplaying = false;
@@ -4523,6 +5690,13 @@ void aurora_replay_set_camera(const float* view) {
     sCamera = from_flat(view);
   }
 }
+
+void aurora_replay_set_lens(float zoom, float reach) {
+  sZoom = zoom > 0.f ? zoom : 1.f;
+  sReach = reach > 0.f ? reach : 0.f;
+}
+
+void aurora_replay_hide_2d(bool hidden) { sHide2d = hidden; }
 
 uint32_t aurora_replay_task_draws(uint64_t task) {
   const auto it = sTaskDraws.find(task);

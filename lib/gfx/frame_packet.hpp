@@ -136,6 +136,26 @@ inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
   layout.key = hasher.digest();
 }
 
+// Whether two layouts are made from the same attachments, formats and sizes (all but the key).
+inline bool same_target_layout(const RenderTargetLayout& a, const RenderTargetLayout& b) noexcept {
+  if (a.colorAttachmentCount != b.colorAttachmentCount || a.depthStencilFormat != b.depthStencilFormat ||
+      a.sampleCount != b.sampleCount) {
+    return false;
+  }
+  for (uint32_t i = 0; i < a.colorAttachmentCount; ++i) {
+    const auto& x = a.colorAttachments[i];
+    const auto& y = b.colorAttachments[i];
+    if (x.semantic != y.semantic || x.format != y.format || x.width != y.width || x.height != y.height) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Every GX draw asks for its pass's layout (whether its pipeline still fits), and hashing it,
+// a call into XXH3 for each field, was 6% of a replayed picture's time on the Mac (skies-eternal
+// --fps). Each thread keeps the last layout it made, and gives it again, key and all, while the
+// pass's attachments are the same; the key is the same hash as before.
 inline RenderTargetLayout RenderPass::target_layout() const noexcept {
   RenderTargetLayout layout{
       .colorAttachmentCount = colorAttachmentCount,
@@ -150,7 +170,12 @@ inline RenderTargetLayout RenderPass::target_layout() const noexcept {
         .height = colorAttachments[i].size.height,
     };
   }
+  thread_local RenderTargetLayout last{}; // key 0: none made yet
+  if (last.key != 0 && same_target_layout(layout, last)) {
+    return last;
+  }
   finalize_render_target_layout(layout);
+  last = layout;
   return layout;
 }
 

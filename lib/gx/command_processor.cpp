@@ -34,6 +34,7 @@
 namespace aurora::gx::fifo {
 std::array<std::atomic<uint64_t>, 8> g_mergeCounts{};
 std::array<std::atomic<uint64_t>, 4> g_mergeImmCounts{};
+bool g_mergeCounting = false;
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
@@ -151,6 +152,11 @@ struct DrawCache {
   u8 lineMode = 0;
   bool hasPipeline = false;
   gfx::Range uniformRange{};
+  // A uniform built for the state (in sUniformBytes) and pushed to the frame's uniform buffer
+  // (uniformRange) only when a draw command uses it: a replay builds one for many draws that
+  // off_screen then leaves out (on the deck of Alfonso's ship, about 1,300 a picture), and
+  // nothing reads it.
+  bool uniformPending = false;
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -158,8 +164,117 @@ struct DrawCache {
   // The texture coordinates the cached pipeline reads from the vertex stream although the
   // game indexes them (expand_small_arrays), one bit for each of TEX0..TEX7.
   u8 expandMask = 0;
+  // The matrices the cached uniform carries (a replay's, while it swaps them in), for
+  // off_screen.
+  Mat4x4<float> uniformProj{};
+  std::array<Mat3x4<float>, MaxPnMtx> uniformPos{};
+  // Set when a draw left out by off_screen moved the cache past the last draw command: the
+  // next draw does not merge onto that command.
+  bool ahead = false;
 };
 DrawCache sDrawCache;
+ByteBuffer sUniformBytes; // the draw cache's pending uniform
+
+// A replay's draw left out as off screen before it was resolved: on the deck of Alfonso's
+// ship (tick 7000) about 1,400 pieces a picture change the pipeline and are then left out,
+// each resolving a pipeline, textures and a uniform (most of resolve_gx_draw's 13.7% of the
+// game thread on an Odin 2 Portal) that the next piece to change the pipeline replaces. The
+// draw owes that resolve. Until something pays it, the draw cache and the state's dirty bits
+// stand as they were before the draw, except that the dirty bits it would have cleared read
+// clear (dirty below keeps them) and the cache's uniform matrices are the draw's. A later
+// draw in the same state (nothing dirty but immediates) is left out against those matrices
+// as it would have been; a draw that changes the pipeline puts the kept bits back and
+// resolves as the next draw would have (settle_owed); anything else that would read the
+// cache pays the debt first, in the left-out draw's own terms: its primitive, format and
+// render target, and the state as it was (only the uniform's parts and the immediates may
+// have changed since, and those the next draw builds again itself).
+struct Owed {
+  bool active = false;
+  u32 dirty = 0; // the state's dirty bits when the draw was left out
+  GXPrimitive prim = GX_TRIANGLES;
+  GXVtxFmt fmt = GX_VTXFMT0;
+  u16 vtxCount = 0;
+  u64 targetLayoutKey = 0;
+  u64 bindGeneration = 0;
+};
+Owed sOwed;
+
+// A draw wholly outside the clip volume draws nothing, and the game draws many: its models are
+// transformed on the CPU whole, the GPU clipping away what is out of view. On the deck of the
+// Valuan ship in the opening (tick ~6990) 6,300 of a tick's 6,400 draws lie off screen (most
+// behind the camera), and each was copied, put in a draw command and encoded in each of the
+// tick's three decodes: the stutter there on an Odin 2 Portal. off_screen tests a triangle
+// draw's box of positions under the matrices its uniform carries, with a margin past the edges
+// (2% of w: the PlayStation look moves a vertex by at most half a 240-line cell); the draw's
+// state is still resolved, so its textures are noted for a replay's pairing as before. Lines
+// and points (widened on screen), draws with a matrix index per vertex, draws whose positions
+// are not F32 in the stream, and every draw while the draw trace (aurora_gx_trace_begin)
+// hashes them, are drawn as before. AURORA_CULL=0 draws them all.
+static const bool sCullOff = [] {
+  const char* e = std::getenv("AURORA_CULL");
+  return e != nullptr && e[0] == '0';
+}();
+
+static bool may_cull(GXPrimitive prim) noexcept {
+  return !sCullOff && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS &&
+         g_gxState.vtxDesc[GX_VA_PNMTXIDX] == GX_NONE && g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT &&
+         !trace_hash::g_draws;
+}
+
+// Whether every vertex of the draw is outside one edge of the clip volume (or behind the eye)
+// under the cached uniform's matrices.
+static bool off_screen(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize, const u8* vertices) noexcept {
+  const auto& posFmt = g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+  if (posFmt.type != GX_F32 || posFmt.cnt != GX_POS_XYZ || vtxCount == 0) {
+    return false;
+  }
+  u32 offset = 0; // past the texture matrix indices, a byte each
+  for (int i = GX_VA_TEX0MTXIDX; i <= GX_VA_TEX7MTXIDX; ++i) {
+    offset += g_gxState.vtxDesc[i] != GX_NONE;
+  }
+  float lo[3] = {INFINITY, INFINITY, INFINITY};
+  float hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+  for (u32 v = 0; v < vtxCount; ++v) {
+    const u8* at = vertices + v * vtxSize + offset;
+    for (int c = 0; c < 3; ++c) {
+      u32 bits;
+      std::memcpy(&bits, at + c * 4, 4);
+      bits = __builtin_bswap32(bits); // the stream is big-endian
+      float f;
+      std::memcpy(&f, &bits, 4);
+      if (!std::isfinite(f)) {
+        return false;
+      }
+      lo[c] = std::min(lo[c], f);
+      hi[c] = std::max(hi[c], f);
+    }
+  }
+  const auto& m = sDrawCache.uniformPos[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)];
+  const auto& proj = sDrawCache.uniformProj;
+  // Each edge's test is linear in the position: the box's corners all outside one edge put
+  // every vertex, inside the box, outside it too.
+  u32 outside = 0x1F;
+  for (int k = 0; k < 8 && outside != 0; ++k) {
+    const float x = (k & 1) != 0 ? hi[0] : lo[0];
+    const float y = (k & 2) != 0 ? hi[1] : lo[1];
+    const float z = (k & 4) != 0 ? hi[2] : lo[2];
+    const float vx = m.m0[0] * x + m.m0[1] * y + m.m0[2] * z + m.m0[3];
+    const float vy = m.m1[0] * x + m.m1[1] * y + m.m1[2] * z + m.m1[3];
+    const float vz = m.m2[0] * x + m.m2[1] * y + m.m2[2] * z + m.m2[3];
+    const float cx = proj.m0[0] * vx + proj.m0[1] * vy + proj.m0[2] * vz + proj.m0[3];
+    const float cy = proj.m1[0] * vx + proj.m1[1] * vy + proj.m1[2] * vz + proj.m1[3];
+    const float cw = proj.m3[0] * vx + proj.m3[1] * vy + proj.m3[2] * vz + proj.m3[3];
+    const float margin = 0.02f * std::abs(cw) + 1e-4f;
+    u32 code = 0;
+    code |= static_cast<u32>(cx < -cw - margin);
+    code |= static_cast<u32>(cx > cw + margin) << 1;
+    code |= static_cast<u32>(cy < -cw - margin) << 2;
+    code |= static_cast<u32>(cy > cw + margin) << 3;
+    code |= static_cast<u32>(cw < -1e-4f) << 4;
+    outside &= code;
+  }
+  return outside != 0;
+}
 
 // The pipelines this frame's draws used, most recent first. A draw whose state changed
 // usually goes back to a pipeline drawn with moments before (sprites alternating with
@@ -174,18 +289,50 @@ struct PipelineMemo {
 };
 constexpr size_t kPipelineMemoSize = 8;
 std::array<PipelineMemo, kPipelineMemoSize> sPipelineMemo;
+// The memo's slots, most recent first; the first sPipelineMemoCount are in use. An entry is
+// 2.9 KB (the config and its shader info), and moving entries to keep the order moved about
+// 3 MB a tick under skies-eternal's --fps (some 3,000 lookups a tick, a third of them hits
+// past the first): the order moves instead.
+std::array<u8, kPipelineMemoSize> sPipelineMemoOrder{0, 1, 2, 3, 4, 5, 6, 7};
+static_assert(kPipelineMemoSize == 8);
 size_t sPipelineMemoCount = 0;
+
+// Whether two configs that populate_pipeline_config filled are the same, byte for byte. The
+// TEV stages are 2,112 of a config's 2,772 bytes, and a draw uses one to three of them:
+// populate_pipeline_config leaves the stages past the count (and the indirect stages past
+// theirs) as a default ShaderConfig has them, so with the counts equal those are equal too
+// and are not compared. On an Odin 2 Portal the memo's compares were about 4% of the game's
+// cycles on Alfonso's bridge at --fps 60.
+bool same_config(const PipelineConfig& a, const PipelineConfig& b) noexcept {
+  const auto* pa = reinterpret_cast<const u8*>(&a);
+  const auto* pb = reinterpret_cast<const u8*>(&b);
+  const auto same = [&](size_t from, size_t to) { return std::memcmp(pa + from, pb + from, to - from) == 0; };
+  constexpr size_t shader = offsetof(PipelineConfig, shaderConfig);
+  constexpr size_t tev = shader + offsetof(ShaderConfig, tevStages);
+  constexpr size_t tevCount = shader + offsetof(ShaderConfig, tevStageCount);
+  constexpr size_t ind = shader + offsetof(ShaderConfig, indStages);
+  constexpr size_t indCount = shader + offsetof(ShaderConfig, numIndStages);
+  static_assert(tev < tevCount && tevCount < ind && ind < indCount);
+  const u32 stages = a.shaderConfig.tevStageCount;
+  const u32 indStages = a.shaderConfig.numIndStages;
+  if (stages != b.shaderConfig.tevStageCount || indStages != b.shaderConfig.numIndStages || stages > MaxTevStages ||
+      indStages > MaxIndStages) {
+    return false;
+  }
+  return same(0, tev) && same(tev, tev + stages * sizeof(TevStage)) && same(tevCount, ind) &&
+         same(ind, ind + indStages * sizeof(IndStage)) && same(indCount, sizeof(PipelineConfig));
+}
 
 // Fills config's shader info and pipeline from the memo or, on a miss, the pipeline cache.
 void resolve_pipeline_memo(DrawCache& cache, uint64_t targetLayoutKey) noexcept {
   for (size_t i = 0; i < sPipelineMemoCount; ++i) {
-    const auto& memo = sPipelineMemo[i];
-    if (memo.targetLayoutKey == targetLayoutKey && std::memcmp(&memo.config, &cache.config, sizeof(PipelineConfig)) == 0) {
+    const auto& memo = sPipelineMemo[sPipelineMemoOrder[i]];
+    if (memo.targetLayoutKey == targetLayoutKey && same_config(memo.config, cache.config)) {
       cache.shaderInfo = memo.shaderInfo;
       cache.pipelineRef = memo.pipelineRef;
       if (i != 0) {
-        std::rotate(sPipelineMemo.begin(), sPipelineMemo.begin() + static_cast<ptrdiff_t>(i),
-                    sPipelineMemo.begin() + static_cast<ptrdiff_t>(i + 1));
+        std::rotate(sPipelineMemoOrder.begin(), sPipelineMemoOrder.begin() + static_cast<ptrdiff_t>(i),
+                    sPipelineMemoOrder.begin() + static_cast<ptrdiff_t>(i + 1));
       }
       return;
     }
@@ -195,9 +342,11 @@ void resolve_pipeline_memo(DrawCache& cache, uint64_t targetLayoutKey) noexcept 
   if (sPipelineMemoCount < kPipelineMemoSize) {
     ++sPipelineMemoCount;
   }
-  std::move_backward(sPipelineMemo.begin(), sPipelineMemo.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount - 1),
-                     sPipelineMemo.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount));
-  sPipelineMemo[0] = {targetLayoutKey, cache.config, cache.shaderInfo, cache.pipelineRef};
+  // The least recent slot (or, while the memo grows, an unused one) takes the new entry and
+  // goes first.
+  std::rotate(sPipelineMemoOrder.begin(), sPipelineMemoOrder.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount - 1),
+              sPipelineMemoOrder.begin() + static_cast<ptrdiff_t>(sPipelineMemoCount));
+  sPipelineMemo[sPipelineMemoOrder[0]] = {targetLayoutKey, cache.config, cache.shaderInfo, cache.pipelineRef};
 }
 
 FogRangeLutKey fog_range_lut_key() noexcept {
@@ -542,12 +691,17 @@ static bool immediates_unchanged(GXVtxFmt fmt) noexcept {
 // Textures a replay's cross-faded draw binds instead of the state's (its previous cell's).
 static std::span<const replay::PreviousTexture> sTextureOverride;
 
-static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
-                         u32 numIndices) noexcept {
+// A draw's pipeline, bind groups and uniform, and its immediates but for where its vertices
+// start.
+static void settle_owed() noexcept;
+
+static DrawImmediateData resolve_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
+                                         const u64* owedLayoutKey = nullptr) noexcept {
+  settle_owed();
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
-  DrawImmediateData immediates{.vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx, .fade = sDrawFade};
+  DrawImmediateData immediates{.currentPnMtx = state.currentPnMtx, .fade = sDrawFade};
   bool floatArrays = false;
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
@@ -565,7 +719,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   }
 
   const u8 lineMode = line_mode_for_prim(prim);
-  const auto targetLayoutKey = gfx::get_render_target_layout().key;
+  const auto targetLayoutKey = owedLayoutKey != nullptr ? *owedLayoutKey : gfx::get_render_target_layout().key;
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   if (!pipelineValid) {
@@ -604,10 +758,16 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     }
   }
 
-  const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+  const bool uniformValid = (state.dirty & DirtyUniform) == 0 && (cache.uniformPending || cache.uniformRange.size != 0);
   if (!uniformValid) {
     replay::before_uniform(prim, fmt, vtxCount);
-    cache.uniformRange = build_uniform(cache.shaderInfo);
+    fill_uniform_bytes(sUniformBytes, cache.shaderInfo);
+    cache.uniformPending = true;
+    cache.uniformRange = {};
+    cache.uniformProj = state.proj;
+    for (u32 i = 0; i < MaxPnMtx; ++i) {
+      cache.uniformPos[i] = state.pnMtx[i].pos;
+    }
     replay::after_uniform();
     state.dirty &= ~DirtyUniform;
   }
@@ -622,6 +782,37 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
 
   state.dirty &= ~DirtyImmediates;
+  return immediates;
+}
+
+// What a left-out draw owed (sOwed), settled before anything reads the draw cache: dropped
+// when the pipeline has changed since (the next resolve does all it would have, and with the
+// kept dirty bits back, nothing of the cache is taken as it stood), else paid.
+static void settle_owed() noexcept {
+  if (!sOwed.active) {
+    return;
+  }
+  sOwed.active = false;
+  const u32 since = g_gxState.dirty;
+  g_gxState.dirty |= sOwed.dirty;
+  if (since & DirtyPipeline) {
+    return;
+  }
+  g_gxState.dirty = sOwed.dirty;
+  resolve_gx_draw(sOwed.prim, sOwed.fmt, sOwed.vtxCount, &sOwed.targetLayoutKey);
+  g_gxState.dirty |= since;
+}
+
+static void emit_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, DrawImmediateData immediates,
+                         gfx::Range vertRange, gfx::Range idxRange, u32 numIndices) noexcept {
+  auto& state = g_gxState;
+  auto& cache = sDrawCache;
+  immediates.vtxStart = vertRange.offset;
+  cache.ahead = false;
+  if (cache.uniformPending) {
+    cache.uniformRange = gfx::push_uniform(sUniformBytes.data(), sUniformBytes.size());
+    cache.uniformPending = false;
+  }
 
   uint32_t instanceCount = 1;
   if (prim == GX_LINES) {
@@ -644,6 +835,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       .instanceCount = instanceCount,
       .dstAlpha = state.dstAlpha,
   });
+}
+
+static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
+                         u32 numIndices) noexcept {
+  const DrawImmediateData immediates = resolve_gx_draw(prim, fmt, vtxCount);
+  emit_gx_draw(prim, fmt, vtxCount, immediates, vertRange, idxRange, numIndices);
 }
 
 static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
@@ -755,26 +952,46 @@ static ExpandedDraw expand_small_arrays(GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
   out.append_zeroes(size_t(newSize) * vtxCount);
   u8* dst = out.data();
   const u8* src = vertices;
+  // Each present attribute's length in the stream and whether it is expanded, worked out once
+  // for the draw rather than for every vertex; a run of attributes copied as they are is one step.
+  struct Step {
+    u32 len;
+    s32 t;      // the expanded coordinate set, or -1 to copy
+    u32 stride; // of its array, when expanded
+    bool index8;
+  };
+  std::array<Step, GX_VA_TEX7 - GX_VA_PNMTXIDX + 1> steps;
+  size_t stepCount = 0;
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto type = g_gxState.vtxDesc[i];
+    if (type == GX_NONE) {
+      continue;
+    }
+    const auto attr = static_cast<GXAttr>(i);
+    const auto& attrFmt = vtxFmt.attrs[i];
+    u32 len;
+    if (type == GX_DIRECT) {
+      len = comp_type_size(attr, attrFmt.type) * comp_cnt_count(attr, attrFmt.cnt);
+    } else {
+      const bool nbt3 = i == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
+      len = type == GX_INDEX8 ? (nbt3 ? 3 : 1) : (nbt3 ? 6 : 2);
+    }
+    const int t = i - GX_VA_TEX0;
+    const bool expand = t >= 0 && (result.mask & (1u << t));
+    if (!expand && stepCount != 0 && steps[stepCount - 1].t < 0) {
+      steps[stepCount - 1].len += len; // attributes copied as they are, one after another: one copy
+      continue;
+    }
+    steps[stepCount++] = Step{len, expand ? t : -1, g_gxState.arrays[i].stride, type == GX_INDEX8};
+  }
   for (u16 v = 0; v < vtxCount; ++v) {
-    for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
-      const auto type = g_gxState.vtxDesc[i];
-      if (type == GX_NONE) {
-        continue;
-      }
-      const auto attr = static_cast<GXAttr>(i);
-      const auto& attrFmt = vtxFmt.attrs[i];
-      u32 len;
-      if (type == GX_DIRECT) {
-        len = comp_type_size(attr, attrFmt.type) * comp_cnt_count(attr, attrFmt.cnt);
-      } else {
-        const bool nbt3 = i == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
-        len = type == GX_INDEX8 ? (nbt3 ? 3 : 1) : (nbt3 ? 6 : 2);
-      }
-      const int t = i - GX_VA_TEX0;
-      if (t >= 0 && (result.mask & (1u << t))) {
-        const auto& source = sources[t];
-        const u32 index = type == GX_INDEX8 ? src[0] : (u32(src[0]) << 8 | src[1]);
-        const u32 at = index * g_gxState.arrays[i].stride;
+    for (size_t k = 0; k < stepCount; ++k) {
+      const auto& step = steps[k];
+      const u32 len = step.len;
+      if (step.t >= 0) {
+        const auto& source = sources[step.t];
+        const u32 index = step.index8 ? src[0] : (u32(src[0]) << 8 | src[1]);
+        const u32 at = index * step.stride;
         if (at + source.elemBytes > source.size) {
           return {}; // an index past its array: leave the draw as the game made it
         }
@@ -860,6 +1077,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   // vertex stream instead, so the draws merge (expand_small_arrays).
   static ByteBuffer expanded;
   const ExpandedDraw exp = expand_small_arrays(fmt, vtxCount, vtxSize, vertices, expanded);
+  const u8* streamVertices = vertices; // positions where off_screen reads them, before expansion
   if (exp.mask != 0) {
     vertices = expanded.data();
   }
@@ -870,15 +1088,17 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
   const VtxDescOverride vtxDescOverride{exp.mask};
 
-  if (sMergeSmallDraws && g_gxState.dirty == DirtyImmediates && fmt == sDrawCache.lastDrawFmt &&
+  if (sMergeSmallDraws && !sDrawCache.ahead && g_gxState.dirty == DirtyImmediates && fmt == sDrawCache.lastDrawFmt &&
       sDrawCache.lineMode == 0 && prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS &&
       immediates_unchanged(fmt)) {
     g_gxState.dirty = 0;
   }
-  const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+  const bool cleanState = !sDrawCache.ahead && !sDrawCache.uniformPending && g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
-  {
+  // Kept only for that line: two to eight atomic adds a draw (on an Odin 2 Portal each a call),
+  // and with only the immediates dirty a look at every indexed array.
+  if (g_mergeCounting) {
     // Profiling counts (AURORA_GPU_TIMES line): why a draw did not merge with the one before.
     auto& c = g_mergeCounts;
     auto& c2 = g_mergeImmCounts;
@@ -917,6 +1137,89 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 && lastDraw->immediateData.fade == 0;
+  if (may_cull(prim)) {
+    // Its arrays as push_gx_draw would take them (what the replay notes as read with them).
+    auto& cache = sDrawCache;
+    bool floatArrays = false;
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if (g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) {
+        upload_array(i, fmt);
+        floatArrays |= g_gxState.arrays[i].replayType != 0xFF;
+      }
+    }
+    if (sOwed.active) {
+      // In the state the left-out draw was in, resolved as it would have been.
+      const bool same = (g_gxState.dirty & ~DirtyImmediates) == 0 && !floatArrays && sOwed.fmt == fmt &&
+                        line_mode_for_prim(sOwed.prim) == line_mode_for_prim(prim) &&
+                        sOwed.targetLayoutKey == gfx::get_render_target_layout().key &&
+                        sOwed.bindGeneration == texture::current_bind_generation();
+      if (same && off_screen(fmt, vtxCount, vtxSize, streamVertices)) {
+        replay::note_draw_textures();
+        return;
+      }
+      settle_owed();
+    }
+    // Nothing to resolve (pipeline, textures, uniform): the draw's uniform is the cached one,
+    // and leaving it out changes no state, so a draw after it merges as before. Most of them:
+    // 78% of the off-screen draws on the Valuan ship's deck.
+    const bool resolved = (g_gxState.dirty & ~DirtyImmediates) == 0 && !floatArrays && !sPipelineFloatArrays &&
+                          cache.hasPipeline && cache.fmt == fmt && cache.lineMode == line_mode_for_prim(prim) &&
+                          cache.targetLayoutKey == gfx::get_render_target_layout().key &&
+                          cache.bindGeneration == texture::current_bind_generation() &&
+                          (cache.uniformPending || cache.uniformRange.size != 0);
+    if (resolved) {
+      if (off_screen(fmt, vtxCount, vtxSize, streamVertices)) {
+        replay::note_draw_textures();
+        return;
+      }
+    } else if (!canMerge) {
+      // A replay's draw whose pipeline changed: its matrices first, and if it is off screen it
+      // owes the rest (sOwed). Not with float arrays (the next draw's pipeline depends on them),
+      // nor where its arrays expand otherwise than the cached pipeline's.
+      if (replay::replaying() && (g_gxState.dirty & DirtyPipeline) != 0 && !floatArrays && !sPipelineFloatArrays &&
+          sDrawExpandMask == cache.expandMask) {
+        const u32 dirty = g_gxState.dirty;
+        replay::before_uniform_probe(prim, fmt, vtxCount);
+        cache.uniformProj = g_gxState.proj;
+        for (u32 i = 0; i < MaxPnMtx; ++i) {
+          cache.uniformPos[i] = g_gxState.pnMtx[i].pos;
+        }
+        replay::after_uniform_probe();
+        if (off_screen(fmt, vtxCount, vtxSize, streamVertices)) {
+          sOwed = Owed{.active = true,
+                       .dirty = dirty,
+                       .prim = prim,
+                       .fmt = fmt,
+                       .vtxCount = vtxCount,
+                       .targetLayoutKey = gfx::get_render_target_layout().key,
+                       .bindGeneration = texture::current_bind_generation()};
+          g_gxState.dirty = 0;
+          cache.ahead = true;
+          replay::note_draw_textures();
+          return;
+        }
+      }
+      // Resolved first: its uniform's matrices (a replay's) decide.
+      const DrawImmediateData immediates = resolve_gx_draw(prim, fmt, vtxCount);
+      if (off_screen(fmt, vtxCount, vtxSize, streamVertices)) {
+        sDrawCache.ahead = true;
+        replay::note_draw_textures();
+        return;
+      }
+      const gfx::Range vertRange = gfx::push_verts(vertices, vertexBytes, 4);
+      u32 numIndices = 0;
+      gfx::Range idxRange;
+      if (prim != GX_TRIANGLES) {
+        static ByteBuffer idxBuf;
+        numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
+        idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
+        idxBuf.clear();
+      }
+      emit_gx_draw(prim, fmt, vtxCount, immediates, vertRange, idxRange, numIndices);
+      replay::note_draw_textures();
+      return;
+    }
+  }
   gfx::Range vertRange = gfx::push_verts(vertices, vertexBytes, canMerge ? 0 : 4);
 
   // Try to merge with previous draw call
@@ -1229,9 +1532,11 @@ void handle_aurora(ByteReader& reader) noexcept {
 }
 
 void clear_draw_cache() noexcept {
+  settle_owed();
   sPipelineMemoCount = 0;
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
+  sDrawCache.uniformPending = false;
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
 }
@@ -1250,16 +1555,21 @@ void forget_array_uploads() noexcept {
 }
 
 void save_draw_cache(int slot) noexcept {
+  settle_owed();
   auto& saved = sSavedDrawCache[slot];
   saved = sDrawCache;
   // As clear_draw_cache leaves it between frames: nothing points into a frame's buffers.
   saved.bindGeneration = 0;
   saved.uniformRange = {};
+  saved.uniformPending = false;
   saved.fogRange = {};
   saved.hasFogRange = false;
 }
 
-void restore_draw_cache(int slot) noexcept { sDrawCache = sSavedDrawCache[slot]; }
+void restore_draw_cache(int slot) noexcept {
+  sOwed.active = false;
+  sDrawCache = sSavedDrawCache[slot];
+}
 
 } // namespace aurora::gx::fifo
 

@@ -381,11 +381,30 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
   return g_device.CreateRenderPipeline(&descriptor);
 }
 
+// The config is filled as a default ShaderConfig would have it, then from the state. Its TEV
+// stages are 2,112 of its 2,720 bytes and a draw uses one to three: the stages past its
+// counts already hold the defaults (a config starts as a default one, and each call leaves
+// them so), so only those between the new counts and the old are reset, with the rest of
+// the shader config. Resetting all of it was 2.7 KB a call, some 3,000 calls a tick under
+// skies-eternal's --fps.
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ZoneScoped;
 
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
-  config.shaderConfig = {};
+  static const ShaderConfig defaults{};
+  const u32 oldStages = std::min<u32>(config.shaderConfig.tevStageCount, MaxTevStages);
+  const u32 oldIndStages = std::min<u32>(config.shaderConfig.numIndStages, MaxIndStages);
+  {
+    auto* to = reinterpret_cast<u8*>(&config.shaderConfig);
+    const auto* from = reinterpret_cast<const u8*>(&defaults);
+    constexpr size_t tev = offsetof(ShaderConfig, tevStages);
+    constexpr size_t tevCount = offsetof(ShaderConfig, tevStageCount);
+    constexpr size_t ind = offsetof(ShaderConfig, indStages);
+    constexpr size_t indCount = offsetof(ShaderConfig, numIndStages);
+    std::memcpy(to, from, tev);
+    std::memcpy(to + tevCount, from + tevCount, ind - tevCount);
+    std::memcpy(to + indCount, from + indCount, sizeof(ShaderConfig) - indCount);
+  }
   config.shaderConfig.fogType = g_gxState.fog.type;
   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
   config.shaderConfig.toonLighting = g_toonLighting;
@@ -460,9 +479,15 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   for (u8 i = 0; i < g_gxState.numTevStages; ++i) {
     config.shaderConfig.tevStages[i] = g_gxState.tevStages[i];
   }
+  for (u32 i = g_gxState.numTevStages; i < oldStages; ++i) {
+    config.shaderConfig.tevStages[i] = defaults.tevStages[i];
+  }
   config.shaderConfig.tevStageCount = g_gxState.numTevStages;
   for (u8 i = 0; i < g_gxState.numIndStages; ++i) {
     config.shaderConfig.indStages[i] = g_gxState.indStages[i];
+  }
+  for (u32 i = g_gxState.numIndStages; i < oldIndStages; ++i) {
+    config.shaderConfig.indStages[i] = defaults.indStages[i];
   }
   config.shaderConfig.numIndStages = g_gxState.numIndStages;
   for (u8 i = 0; i < MaxColorChannels; ++i) {
@@ -508,23 +533,27 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config = {
-      .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
-      .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
-      .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
-      .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
-      .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
-  };
+  // Field by field, as an aggregate would set them: built as one, with the shader config
+  // copied in, it went through a temporary (the config is its own source), two copies of
+  // 2.7 KB a call.
+  config.version = GXPipelineConfigVersion;
+  config.msaaSamples = 1;
+  config.depthFunc = g_gxState.depthFunc;
+  config.cullMode = cullMode;
+  config.blendMode = g_gxState.blendMode;
+  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
+  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendOp = g_gxState.blendOp;
+  config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
+  config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
+  config.depthCompare = g_gxState.depthCompare;
+  config.depthUpdate = g_gxState.depthUpdate;
+  config.alphaUpdate = alphaUpdate;
+  config.colorUpdate = g_gxState.colorUpdate;
+  static_assert(sizeof(PipelineConfig) == 4 + 4 + sizeof(ShaderConfig) + 6 * 4 + 4 + 3 * 4 + 4,
+                "a field was added: set it here too");
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
