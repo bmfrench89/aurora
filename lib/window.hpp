@@ -11,6 +11,7 @@ namespace aurora::window {
 enum class CustomEvent {
   FutureResize,
   RefreshSurface,
+  SurfaceReady, // wakes the game thread to look again at whether it is paused (set_surface_ready)
   End,
 };
 static Uint32 operator+(Uint32 lhs, CustomEvent rhs) { return lhs + static_cast<Uint32>(rhs); }

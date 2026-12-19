@@ -535,8 +535,18 @@ bool is_presentable() noexcept {
 }
 
 void set_surface_ready(bool ready) noexcept {
-  g_surfaceReady.store(ready, std::memory_order_release);
+  const bool was = g_surfaceReady.exchange(ready, std::memory_order_acq_rel);
   time::internal::set_pause_reason(time::internal::PauseReason::Surface, !ready);
+  // The game thread looks again at whether it is paused only when it handles an event
+  // (sync_paused), and while paused it waits for one (poll_events). On Android the surface
+  // comes back on the UI thread after SDL has already posted the resume's own events
+  // (AuroraSurface.surfaceChanged), so those can find it not ready yet; and the focus event
+  // that follows is dropped when SDL already gave the window focus. Without another event
+  // the game stayed paused on a black screen after reopening until a button was pressed
+  // (seen on the AYN Thor, 2026-12-17). So wake it.
+  if (ready && !was && g_sdlCustomEventsStart != 0) {
+    push_custom_event(CustomEvent::SurfaceReady);
+  }
 }
 
 SurfaceLock::SurfaceLock() noexcept {
